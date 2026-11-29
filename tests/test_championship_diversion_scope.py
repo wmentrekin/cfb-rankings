@@ -492,3 +492,55 @@ if __name__ == "__main__":
                 print(f"FAIL  {name}: {exc}")
     print(f"\n{failures} failure(s)")
     sys.exit(1 if failures else 0)
+
+
+# =============================================================================
+# A title sponsor in front of the conference's name.
+#
+# The 2026 Big 12 game is labelled 'Edward Jones Big 12 Championship'. That was rejected as a
+# mismatch, so the game stayed in an ordinary week column beside the Conference Championship
+# column: two "Week 14" columns on the Season Grid, with Texas Tech and Utah showing a computed
+# status in one and their real game in the other.
+# =============================================================================
+def test_a_sponsor_in_front_of_the_conference_name_is_still_that_conferences_title_game():
+    rows = _champ_notes_game(401869533, "Big 12", "Edward Jones Big 12 Championship", season=2026,
+                             home="Utah", away="Texas Tech", start_date="2026-12-05 01:00:00")
+    assert identify_conference_championship_games(rows, 2026) == {"Big 12": 401869533}
+
+
+def test_a_sponsor_in_front_of_an_aliased_conference_name_is_accepted_too():
+    rows = _champ_notes_game(1, "Mid-American", "Marathon MAC Championship", season=2026)
+    rows += _champ_notes_game(2, "American Athletic", "Sponsor American Championship", season=2026)
+    assert identify_conference_championship_games(rows, 2026) == {"Mid-American": 1, "American Athletic": 2}
+
+
+def test_a_label_naming_another_conference_is_still_a_mismatch(caplog):
+    """The sponsor allowance only matches the row's OWN conference at the end of the label,
+    as a whole word."""
+    rows = _champ_notes_game(1, "SEC", "Edward Jones Big 12 Championship", season=2026)
+    rows += _champ_notes_game(2, "Big 12", "Not The Big 120 Championship", season=2026)
+    rows += _champ_notes_game(3, "ACC", "SWACC Championship", season=2026)
+    with caplog.at_level(logging.WARNING, logger="cfb_lp"):
+        found = identify_conference_championship_games(rows, 2026)
+    assert found == {}
+    assert caplog.text.count("does not match its own row's conference") >= 3
+
+
+def test_real_2026_title_games_all_land_in_the_championship_column():
+    """The nine title games stored for 2026, with their real labels: every one is identified,
+    so none is left behind in a second week column."""
+    real = {
+        "Conference USA": (401869535, "Conference USA Championship"),
+        "Sun Belt": (401869546, "Sun Belt Championship"),
+        "Big 12": (401869533, "Edward Jones Big 12 Championship"),
+        "Pac-12": (401869542, "Pac-12 Championship"),
+        "ACC": (401858318, "ACC Championship"),
+        "Mid-American": (401869536, "MAC Championship"),
+        "SEC": (401869545, "SEC Championship"),
+        "American Athletic": (401869532, "American Championship"),
+        "Big Ten": (401869534, "Big Ten Championship"),
+    }
+    rows = []
+    for conf, (gid, notes) in real.items():
+        rows += _champ_notes_game(gid, conf, notes, season=2026, start_date="2026-12-05 17:00:00")
+    assert identify_conference_championship_games(rows, 2026) == {c: g for c, (g, _n) in real.items()}
