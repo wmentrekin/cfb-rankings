@@ -1397,3 +1397,53 @@ if __name__ == "__main__":
                 print(f"FAIL  {name}: {exc}")
     print(f"\n{failures} failure(s)")
     sys.exit(1 if failures else 0)
+
+
+# =============================================================================
+# A title game that is SET (labelled by CFBD, both teams named) but not yet played.
+#
+# The two tests above pin the opposite case on purpose: a game the STRUCTURAL rule only guessed
+# at eliminates nobody before it is played. A game CFBD itself labels "<Conference>
+# Championship" is the conference's announced pairing, and everyone else is out from that
+# moment: 2026 championship week showed Iowa "possible" all week beside Indiana-UCLA.
+# =============================================================================
+def _k1_labelled_unplayed_rows(notes="ACC Championship"):
+    rows = [dict(r) for r in _k1_unplayed_championship_rows()]
+    labelled = 0
+    for row in rows:
+        if {row.get("team"), row.get("opponent")} == {"Duke", "Virginia"} and row.get("status") == "upcoming":
+            row["notes"] = notes
+            labelled += 1
+    assert labelled == 2, "fixture drift: expected the unplayed Duke-Virginia game as two rows"
+    return rows
+
+
+def test_a_labelled_title_game_eliminates_everyone_else_before_it_is_played():
+    payload = build_schedule_payload(_k1_labelled_unplayed_rows(), _k1_teams_meta(), SEASON)
+    entries = {e["team"]: e for e in _conf_entries(payload, "ACC")}
+    assert _cell(entries["Duke"], CONF_CHAMPIONSHIP_SLOT_ID)["status"] == "upcoming"
+    assert _cell(entries["Virginia"], CONF_CHAMPIONSHIP_SLOT_ID)["status"] == "upcoming"
+    for bystander in ("TeamC", "TeamD"):
+        assert _cell(entries[bystander], CONF_CHAMPIONSHIP_SLOT_ID)["status"] == "eliminated", bystander
+
+
+def test_a_sponsored_label_settles_the_participants_too():
+    payload = build_schedule_payload(
+        _k1_labelled_unplayed_rows("Dr Pepper ACC Championship"), _k1_teams_meta(), SEASON)
+    entries = {e["team"]: e for e in _conf_entries(payload, "ACC")}
+    assert _cell(entries["TeamC"], CONF_CHAMPIONSHIP_SLOT_ID)["status"] == "eliminated"
+
+
+def test_a_labelled_title_game_with_a_placeholder_side_eliminates_nobody():
+    """CFBD can list the game before both teams are known. One real team is not a pairing."""
+    rows = _k1_labelled_unplayed_rows()
+    for row in rows:
+        if row.get("notes") == "ACC Championship":
+            if row.get("team") == "Virginia":
+                row["team"] = "TBD"
+            if row.get("opponent") == "Virginia":
+                row["opponent"] = "TBD"
+    payload = build_schedule_payload(rows, _k1_teams_meta(), SEASON)
+    entries = {e["team"]: e for e in _conf_entries(payload, "ACC")}
+    for bystander in ("TeamC", "TeamD", "Virginia"):
+        assert _cell(entries[bystander], CONF_CHAMPIONSHIP_SLOT_ID)["status"] != "eliminated", bystander

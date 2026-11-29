@@ -404,12 +404,17 @@ def identify_conference_championship_games(
     rows: List[Dict[str, Any]],
     season: int,
     qualifying_conferences: Optional[Dict[str, str]] = None,
+    labelled_conferences: Optional[Set[str]] = None,
 ) -> Dict[str, int]:
     """
     Returns: Dict[conference name -> game_id] for the identified championship
     game of each qualifying conference that has at least one candidate row
     this season. A qualifying conference with no conference_game=true rows
     this season (e.g. incomplete data) simply has no entry.
+
+    `labelled_conferences`, when given, is filled with the conferences whose game was
+    identified from CFBD's own "... Championship" label. That is the authoritative signal;
+    the structural rule that covers the rest is a guess from the schedule's shape.
     """
     # Deliberately gated to the UNION of the two curated format lists -- flat-format
     # QUALIFYING_CHAMPIONSHIP_CONFERENCES plus divisional-format
@@ -533,6 +538,8 @@ def identify_conference_championship_games(
             continue
         result[conf] = next(iter(game_ids))
         notes_resolved_conferences.add(conf)
+    if labelled_conferences is not None:
+        labelled_conferences.update(notes_resolved_conferences)
 
     candidates: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for row in rows:
@@ -1898,7 +1905,9 @@ def compute_season_standings(
     # BEFORE that call rather than merely before some later display step. Both depend only on
     # rows/season (and, for the CCG outcomes, champ_games_by_conf, identified one line above) --
     # nothing either needs is computed any later than this point.
-    champ_games_by_conf = identify_conference_championship_games(rows, season)
+    labelled_conferences: Set[str] = set()
+    champ_games_by_conf = identify_conference_championship_games(
+        rows, season, labelled_conferences=labelled_conferences)
     champ_game_ids = set(champ_games_by_conf.values())
     # T2/K4: the identified game's actual winner and loser (absent for a conference with no
     # identified game, or one that hasn't been played yet) -- see
@@ -1920,6 +1929,31 @@ def compute_season_standings(
         ccg_participants_by_conf.setdefault(conf, set()).add(team)
     for conf, team in conference_ccg_losers.items():
         ccg_participants_by_conf.setdefault(conf, set()).add(team)
+
+    # A title game that is SET but not yet played settles who is in it just as finally as a
+    # played one: the conference has announced the pairing, so every other team is out. Without
+    # this, a team that only a tiebreaker or the conference's own ruling kept out (Iowa behind
+    # Indiana and UCLA in 2026; UNLV and Wyoming behind North Dakota State) stayed "possible"
+    # all championship week beside a title game it is not in.
+    #
+    # Only for a game CFBD itself LABELS as that conference's championship. The structural
+    # rule's guess (a lone game in a late week) is not strong enough to eliminate anyone before
+    # a result exists, which is what R3 was protecting against. And only when the game names
+    # two different real teams: a placeholder side contributes nobody.
+    team_names = set(teams_meta)
+    for conf in labelled_conferences:
+        if conf in ccg_participants_by_conf:
+            continue  # already played: the outcome above is the stronger fact
+        game_id = champ_games_by_conf.get(conf)
+        pair = {
+            name
+            for row in rows
+            if row.get("game_id") == game_id and row.get("season") == season
+            for name in (row.get("team"), row.get("opponent"))
+            if name in team_names
+        }
+        if len(pair) == 2:
+            ccg_participants_by_conf[conf] = pair
 
     # T2/R2/K3: Army-Navy must be stripped from the AAC conference tally BEFORE compute_standings
     # runs -- the OPPOSITE ordering from the championship-game exclusion just below, and
