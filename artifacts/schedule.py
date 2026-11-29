@@ -386,6 +386,20 @@ _CHAMPIONSHIP_NOTES_CONFERENCE_ALIASES: Dict[str, str] = {
 }
 
 
+def _is_sponsored_title_label(prefix: str, row_conf: Optional[str]) -> bool:
+    """True when `prefix` (a championship note minus " Championship") is the row's own
+    conference name, or its CFBD alias, with something in front of it: a sponsor.
+
+    Deliberately narrow. The label must END with the name of the conference the row itself
+    belongs to, as a whole word, so "Edward Jones Big 12" matches a Big 12 row and nothing
+    else, and a label naming a different conference is still the mismatch it always was.
+    """
+    if not row_conf or not prefix:
+        return False
+    names = {row_conf} | {alias for alias, conf in _CHAMPIONSHIP_NOTES_CONFERENCE_ALIASES.items() if conf == row_conf}
+    return any(prefix.endswith(" " + name) for name in names)
+
+
 def identify_conference_championship_games(
     rows: List[Dict[str, Any]],
     season: int,
@@ -481,6 +495,13 @@ def identify_conference_championship_games(
         row_conf = row.get("conference")
         prefix = stripped_notes[: -len(_CHAMPIONSHIP_SUFFIX)].strip()
         resolved_conf = _CHAMPIONSHIP_NOTES_CONFERENCE_ALIASES.get(prefix, prefix)
+        if resolved_conf != row_conf and _is_sponsored_title_label(prefix, row_conf):
+            # A title sponsor in front of the conference's name ("Edward Jones Big 12
+            # Championship", first seen for the 2026 game). Without this the label was
+            # rejected as a mismatch, the game stayed in an ordinary week column beside the
+            # Conference Championship column, and both of its teams also showed a computed
+            # status there.
+            resolved_conf = row_conf
         if resolved_conf != row_conf:
             # K2: a naming surprise, not a silent miss -- see module comment ("MISMATCH").
             logger.warning(
