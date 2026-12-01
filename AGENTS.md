@@ -21,10 +21,23 @@ This repo is not intended to become the long-term public website surface.
 ## Current State
 
 - the Streamlit app has been retired: `frontend/streamlit_app.py` is deleted and the deployed Streamlit Cloud app has been taken down
-- the public-facing rankings experience now lives in `personal-site`, which reads published ranking artifacts from Cloudflare R2 (it does not query Supabase or this repo's database directly)
+- the public-facing rankings experience now lives in `personal-site`, which reads published ranking artifacts from Cloudflare R2 (it does not query this repo's database directly)
 - scheduled and manual GitHub Actions runs exist under `.github/workflows/`
 - the model and pipeline are already cleanly separated from the website repo
-- Supabase remains this repo's internal operational database (ingestion + model execution); it is no longer read by any public-facing surface
+- Cloudflare D1 is this repo's internal operational database (ingestion + model execution); it is not read by any public-facing surface. See **Database** below
+
+## Database
+
+The operational database is Cloudflare D1 (SQLite), on the Free plan.
+
+- schema: `database/schema/d1.sql` is the single source of truth (tables, the `rankings_games` and `schedule_grid` views, and notes on what each table means). A schema change is an edit there, applied to D1 with `wrangler d1 execute <database> --remote --file=database/schema/d1.sql` before the code that needs it merges
+- access: every read and write goes through `database/db.py` (`read_df`, `execute`, `upsert`, `replace_rows`, `check_columns`), which talks to D1's REST API via `database/d1_client.py`. Tests run against `LocalSQLiteBackend`, an in-process SQLite with the same schema (`tests/conftest.py` installs one for every test)
+- credentials: the GitHub Actions secrets `CF_ACCOUNT_ID`, `CF_D1_DATABASE_ID` and `CF_D1_API_TOKEN`, passed to every workflow step that touches the database (locally, the same names in `.env`)
+- failures: any database error ends an entry point with a `DB_FAILURE` line and a non-zero exit (`database/db_failures.py`); the workflows grep for it and turn the job red
+- quirk: D1 binds every JSON number parameter as REAL, so `database/db.py` sends a number bound to a TEXT column (e.g. `teams.zip`, `games.playoff_bracket_slot`) as text; otherwise it would be stored as `'30332.0'`
+- limits: the Free plan has hard daily limits of 100k rows written and 5M rows read (reset 00:00 UTC). Every index entry counts as a row written, so keep indexes minimal, and prefer targeted reads over full-table scans
+- backups: `.github/workflows/d1-backup.yml` exports the database weekly (Wednesday 13:17 UTC, away from the Sunday pipeline run, because an export blocks other queries while it runs) to R2 at `backups/d1/<YYYY-MM-DD>.sql`, keeping the newest 26 (`scripts/backup_d1.py`). Restore one into an empty database with `wrangler d1 execute <database> --remote --file=<date>.sql`
+- undo: D1 Time Travel keeps 7 days of point-in-time history. `wrangler d1 time-travel restore <database> --timestamp=<UTC timestamp>` rewinds the WHOLE database to that moment (every later write is reverted too); `scripts/rerun_published_weeks.py` prints the exact command before its first write
 
 ## Long-Term Vision
 
@@ -62,10 +75,9 @@ Public rankings should ultimately be delivered as durable artifacts rather than 
 Likely options to evaluate:
 
 - static JSON artifacts committed or published for site consumption
-- Supabase-backed artifact storage if that remains operationally simplest
 - Cloudflare-friendly artifact storage aligned with the eventual site deployment path
 
-**Resolved**: Cloudflare R2 was chosen. `artifacts/r2.py` publishes a JSON ranking artifact per season/week after each pipeline run, and `personal-site` consumes it directly -- Supabase is not in the public read path.
+**Resolved**: Cloudflare R2 was chosen. `artifacts/r2.py` publishes a JSON ranking artifact per season/week after each pipeline run, and `personal-site` consumes it directly -- the database is not in the public read path.
 
 Current bias:
 
@@ -94,7 +106,7 @@ Current bias:
 
 - ~~what exact artifact shape should be published for the site~~ -- **resolved**: `{season, week, generated_at_utc, rankings:[{rank, team, conference, record, rating, delta}]}`, see `artifacts/r2.py`
 - ~~where should artifacts live long-term~~ -- **resolved**: Cloudflare R2
-- should the pipeline still write to database tables once the site no longer depends on them -- still yes for now: Supabase remains the operational DB the pipeline/model run against; only the public read path moved off it
+- should the pipeline still write to database tables once the site no longer depends on them -- still yes for now: D1 is the operational DB the pipeline/model run against; only the public read path moved off it
 - how much historical season/week browsing should the public site support at launch -- open
 - ~~whether GitHub Actions should publish directly into `personal-site`, to shared storage, or to both~~ -- **resolved**: shared storage (R2), not committed into `personal-site`
 

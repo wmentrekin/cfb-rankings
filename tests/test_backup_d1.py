@@ -201,12 +201,14 @@ WORKFLOW = REPO / ".github" / "workflows" / "d1-backup.yml"
 
 def test_workflow_wiring():
     src = WORKFLOW.read_text()
-    assert "workflow_dispatch:" in src and "schedule:" not in src
-    assert "group: weekly-rankings" in src and "cancel-in-progress: false" in src
+    assert "workflow_dispatch:" in src
+    # Weekly, Wednesday 13:17 UTC: away from Sunday's run (often hours late) and Dec 7/8 runs.
+    assert "- cron: '17 13 * * 3'" in src
+    assert "group: d1-backup" in src and "cancel-in-progress: false" in src
+    assert "group: weekly-rankings" not in src
     for secret in ("CF_ACCOUNT_ID", "CF_D1_DATABASE_ID", "CF_D1_API_TOKEN",
                    "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME"):
         assert f"{secret}: ${{{{ secrets.{secret} }}}}" in src
     assert "DB_HOST" not in src
-    for marker in ("DB_FAILURE", "MIGRATION_MISMATCH", "COMPARE_RESULT: FAIL"):
-        assert f'grep -q "{marker}"' in src
+    assert 'grep -q "DB_FAILURE"' in src
     assert "scripts/backup_d1.py" in src and "|| true" not in src

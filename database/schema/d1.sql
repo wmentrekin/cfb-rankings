@@ -1,9 +1,31 @@
 -- Cloudflare D1 (SQLite) schema for cfb-rankings.
 --
--- Port of the live Supabase Postgres schema (games, teams, non_fbs_teams, ratings and the
--- rankings_games / schedule_grid views). ratings_test is deliberately not created. Column
--- names and order match Postgres exactly, so SELECT * returns the same columns on both
--- backends.
+-- The schema of the pipeline's database (games, teams, non_fbs_teams, ratings and the
+-- rankings_games / schedule_grid views). It replaced the previous database's schema and its
+-- numbered migrations: column names and order were kept, so SELECT * returns the same
+-- columns as before. A schema change is an edit here, applied to D1 by hand
+-- (wrangler d1 execute --remote --file) before the code that needs it merges.
+--
+-- Table semantics carried over from the retired migrations:
+--   games          bronze, one row per CFBD game (all season types). Unplayed and future
+--                  games carry home_score = away_score = 0, not NULL. notes and the playoff_*
+--                  columns come from CFBD's /games response (notes, and the nested playoff
+--                  object: round_name, round, bracket_slot, bowl_name, home_seed, away_seed)
+--                  and are NULL outside CFP games, which is correct, not a gap.
+--                  playoff_round_order holds playoff.round (round_order is not a field of
+--                  that object). playoff_bracket_slot is TEXT on purpose: CFBD documents it
+--                  as a string, so a non-digit value must not be lost. The seeds are
+--                  schema-level only (never confirmed populated), so consumers degrade to a
+--                  plain bye label when a seed is NULL.
+--   teams          the model's definition of the FBS universe. Every reader (the model's
+--                  team list, the ingest's game filter, the Season Grid's team set, main.py's
+--                  season-has-teams guard) assumes every row is FBS.
+--   non_fbs_teams  non-FBS opponents (fcs, ii, ii/iii, iii ...), kept out of teams for that
+--                  reason. Keyed on (season, school) because school is the join key everywhere
+--                  else (games.home_team/away_team, schedule_grid.team, ratings.team). Holds
+--                  only the label/logo columns. classification is not constrained: the ingest
+--                  enforces "not fbs".
+--   ratings        one row per team per season/week, written by the model.
 --
 -- Type mapping:
 --   bigint, integer              -> INTEGER
@@ -13,7 +35,9 @@
 --   timestamp (naive UTC)        -> TEXT 'YYYY-MM-DD HH:MM:SS' (sorts and compares as text,
 --                                   and in the same format as datetime('now'))
 --   text[]                       -> TEXT holding a JSON array ('[]' and NULL are different)
--- database/db.py converts these back to the Python types callers get from Postgres.
+-- database/db.py converts these back to the Python types callers expect (bool, list,
+-- datetime). D1 binds every JSON number parameter as REAL, so database/db.py also sends a
+-- number bound for a TEXT column (teams.zip, games.playoff_bracket_slot) as text.
 --
 -- Safe to re-run: tables and indexes use IF NOT EXISTS, views are dropped and recreated
 -- (SQLite has no CREATE OR REPLACE VIEW). No BEGIN or COMMIT and no PRAGMA, which D1 rejects
@@ -110,10 +134,9 @@ CREATE TABLE IF NOT EXISTS ratings (
   PRIMARY KEY (season, week, team)
 );
 
--- rankings_games: the model's regular-season view. In Postgres it was created as
--- SELECT * before migration 0002 added notes and the playoff columns, and Postgres froze the
--- column list at creation, so the live view has exactly these 18 columns. Listed explicitly
--- here to keep it that way.
+-- rankings_games: the model's regular-season view (conference championship games are
+-- season_type 'regular' too). It has always had exactly these 18 columns -- it predates notes
+-- and the playoff columns -- so they are listed explicitly to keep it that way.
 DROP VIEW IF EXISTS rankings_games;
 CREATE VIEW rankings_games AS
 SELECT
@@ -138,10 +161,18 @@ SELECT
 FROM games
 WHERE season_type = 'regular';
 
--- schedule_grid: one row per team per game (home and away perspectives, UNION ALL), as in
--- migrations 0003 and 0006. status is 'upcoming' while start_date is in the future, then
--- win or loss by score, and 'upcoming' again for an equal score (a game not yet scored).
--- now() becomes datetime('now'), which is UTC in the same text format as start_date.
+-- schedule_grid: one row per team per game (home and away perspectives, UNION ALL, every
+-- season type), each from that team's point of view: scores, conference and CFP seed are
+-- flipped here once so no consumer has to re-derive its side from home_away. game_id lets a
+-- consumer pair the two rows of one game. Grain (season, team, season_type, week):
+-- postseason week numbers collide with regular-season ones.
+-- status is derived from start_date, never from score nullness (unplayed games are 0-0):
+-- 'upcoming' while start_date is in the future (datetime('now') is UTC in start_date's text
+-- format), then win or loss by score, and 'upcoming' again for an equal score -- a game not
+-- yet scored, since ties no longer happen. The view never emits 'bye' (a bye is the absence
+-- of a row, filled in by artifacts/schedule.py) or 'tbd': "opponent not in teams" is no
+-- signal for an undetermined opponent, because real games against non-FBS teams look the
+-- same.
 DROP VIEW IF EXISTS schedule_grid;
 CREATE VIEW schedule_grid AS
 SELECT

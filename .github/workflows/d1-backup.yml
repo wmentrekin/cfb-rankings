@@ -1,20 +1,27 @@
-name: Manual - D1 Backup
+name: Weekly - D1 Backup
 
 # Exports the Cloudflare D1 database and stores it privately in R2 at backups/d1/<YYYY-MM-DD>.sql,
-# keeping the newest 26 (scripts/backup_d1.py). Dispatch only for now: run it once right after
-# the initial copy and once after cutover; the weekly cron is added at cutover.
+# keeping the newest 26 (scripts/backup_d1.py). Weekly on a schedule, and by hand whenever a
+# fresh copy is wanted (before a risky manual change, say). D1 Time Travel (7 days) covers
+# short-range undo; these exports are the long-range copies.
 #
-# A D1 export blocks every other query to the database while it runs, so this shares the
-# weekly-rankings concurrency group and must not be started while a pipeline run is in progress.
-#
-# The job fails when the script exits non-zero or its log contains DB_FAILURE,
-# MIGRATION_MISMATCH or COMPARE_RESULT: FAIL.
+# The job fails when the script exits non-zero or its log contains DB_FAILURE.
 
 on:
+  schedule:
+    # Wednesdays at 13:17 UTC. A D1 export blocks every other query to the database while it
+    # runs, so it must not overlap a pipeline run. Mid-week keeps it well clear of the Sunday
+    # 07:00 UTC weekly run (which GitHub often starts 8-9 hours late) and of weekly-update's
+    # dated Dec 7/8 09:00 UTC one-offs; the odd minute avoids the top-of-hour scheduling crush.
+    - cron: '17 13 * * 3'
   workflow_dispatch:
 
+# Its own group, not weekly-rankings: weekly-update.yml cancels in-progress runs in that group,
+# and a backup must never be cancelled half-way by (or cancel) a pipeline run. The mid-week
+# schedule is what keeps the two apart; do not start a manual backup while a pipeline run is
+# in progress.
 concurrency:
-  group: weekly-rankings
+  group: d1-backup
   cancel-in-progress: false
 
 jobs:
@@ -53,8 +60,6 @@ jobs:
           set -e
           failed=0
           if grep -q "DB_FAILURE" backup.log; then echo "::error::The D1 export failed:"; grep "DB_FAILURE" backup.log; failed=1; fi
-          if grep -q "MIGRATION_MISMATCH" backup.log; then failed=1; fi
-          if grep -q "COMPARE_RESULT: FAIL" backup.log; then failed=1; fi
           if [ "$status" -ne 0 ]; then echo "::error::backup_d1.py exited with status $status."; failed=1; fi
           exit $failed
 

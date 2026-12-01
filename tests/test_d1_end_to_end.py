@@ -292,7 +292,7 @@ def test_ingest_stores_d1_formats(loaded):
     assert empty_names == "[]" and (grass, dome) == (0, 0)  # an empty list stays '[]', False is 0
     assert team[4] == pytest.approx(30.5 + 100 / 7)
 
-    # Read back through the seam: the Python types callers get from Postgres.
+    # Read back through the seam: the Python types callers expect (datetime, bool, list).
     df = db.read_df("SELECT * FROM games WHERE season = :s ORDER BY id", {"s": SEASON})
     assert str(df["start_date"].dtype) == "datetime64[ns]"
     assert df["neutral_site"].map(type).eq(bool).all()
@@ -406,8 +406,8 @@ def test_payloads_and_ratings_do_not_depend_on_insertion_order(loaded):
         db.set_backend(forward_backend)
         reverse_backend.close()
 
-    # Each read is ordered by its declared key (plan R2), so Postgres -- whose unordered row
-    # order differs from SQLite's -- returns the same sequence.
+    # Each read is ordered by its declared key (plan R2), so the sequence does not depend on
+    # SQLite's unordered row order.
     grid_keys = [(r["game_id"], r["home_away"]) for r in schedule_artifact._fetch_schedule_grid_rows(None, SEASON)]
     assert grid_keys == sorted(grid_keys) and len(grid_keys) == 2 * len(_games_json(SEASON))
     games = forward_reads["model games"]
@@ -581,24 +581,19 @@ def test_repair_script_runs_on_sqlite(capsys, _isolated_database):
     assert winners == {1: None, 2: "A", 3: None}
 
 
-def test_call_site_sql_also_runs_through_the_postgres_backend_code_path():
-    """The Postgres backend turns `?` and `:name` into SQLAlchemy binds; run the call sites' own
-    SQL through that path too (SQLAlchemy over SQLite with the same schema, since there is no
-    Postgres here). No value conversion happens on this path, as on real Postgres."""
+def test_call_site_sql_runs_with_d1_style_real_number_binding():
+    """D1 binds every JSON number parameter as a REAL. Run the call sites' own SQL (`?` and
+    `:name`, reads and writes) on the local backend with that binding switched on, so a query
+    that only works with integer binds (or writes '1.0' into a TEXT column) fails here."""
     import importlib.util
-    from sqlalchemy import create_engine
-    from sqlalchemy.pool import StaticPool
 
-    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
-    raw = engine.raw_connection()
-    raw.driver_connection.executescript(db.SCHEMA_PATH.read_text())
-    raw.driver_connection.executemany(
+    pg = db.LocalSQLiteBackend(bind_numbers_as_real=True)
+    raw = pg.connection
+    raw.executemany(
         "INSERT INTO games (id, season, week, season_type, home_team, away_team, home_score, away_score, "
         "neutral_site, winner, margin, alpha, start_date) VALUES (?, 2026, ?, 'regular', ?, ?, ?, ?, 0, ?, ?, ?, ?)",
         [(i, 1 + i % 3, f"H{i}", f"A{i}", 20, 10, f"H{i}", 10, 0.8, f"2026-09-0{1 + i % 3} 16:00:00")
          for i in range(1, 151)])
-    raw.driver_connection.commit()
-    pg = db.PostgresBackend(engine=engine)
     db.set_backend(pg)
 
     spec = importlib.util.spec_from_file_location(
@@ -627,13 +622,16 @@ def test_call_site_sql_also_runs_through_the_postgres_backend_code_path():
     assert pg.read_df(SELECT_GAME, {"game_id": 7})["home_team"].tolist() == ["H7"]
     assert pg.execute(UPDATE_GAME, {"game_id": 7, "home_score": 3, "away_score": 10, "winner": "A7",
                                     "margin": 7, "alpha": 1.2}, idempotent=True) == 1
+    assert raw.execute("SELECT home_score, typeof(home_score), winner FROM games WHERE id = 7").fetchone() \
+        == (3, "integer", "A7")
+    assert raw.execute("SELECT typeof(week), typeof(wins) FROM ratings").fetchall() == [("integer", "integer")]
     assert db.failures() == []
     pg.close()
 
 
 def test_logo_coverage_treats_null_and_empty_logos_as_missing(loaded):
-    """main.non_fbs_logo_coverage_is_complete without Postgres's array_length: an opponent with
-    no non_fbs_teams row (NULL) and one stored with '[]' both count as uncovered."""
+    """main.non_fbs_logo_coverage_is_complete: an opponent with no non_fbs_teams row (NULL) and
+    one stored with '[]' both count as uncovered."""
     backend, _ = loaded
     conn = backend.connection
     assert main.non_fbs_logo_coverage_is_complete(SEASON) is False  # Valparaiso and Mercyhurst: '[]'

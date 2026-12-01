@@ -144,7 +144,7 @@ def get_games_by_year_week(year, week=None, season_type='regular'):
     # playoff_home_seed/playoff_away_seed: same nullable-int, no-fillna discipline as
     # playoff_round_order above -- null for every non-CFP-bracket row, which is correct, not a
     # gap. K8: schema-confirmed only (GamePlayoff's home_seed/away_seed), never verified against
-    # a live CFBD payload from this sandbox -- see migration 0005's header.
+    # a live CFBD payload from this sandbox -- see the games notes in database/schema/d1.sql.
     games_df['playoff_home_seed'] = pd.to_numeric(games_df['playoff_home_seed'], errors="coerce").astype("Int64")
     games_df['playoff_away_seed'] = pd.to_numeric(games_df['playoff_away_seed'], errors="coerce").astype("Int64")
     # playoff_bracket_slot is documented by CFBD as a STRING field (not
@@ -174,7 +174,7 @@ def _upsert_games(games_df):
 
     Every column of the frame is written and every non-id column is updated on conflict
     (ON CONFLICT (id) DO UPDATE). start_date is a tz-aware UTC timestamp from CFBD; the D1 seam
-    stores it as naive-UTC 'YYYY-MM-DD HH:MM:SS' (database/db.py), Postgres as before.
+    stores it as naive-UTC 'YYYY-MM-DD HH:MM:SS' (database/db.py).
     """
     games_df = games_df.where(pd.notnull(games_df), None)
     return db.upsert("games", games_df, ["id"])

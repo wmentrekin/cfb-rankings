@@ -17,7 +17,7 @@ SCOPE / BOUNDARY (hard):
   - This module MUST NEVER be imported by, or share a code path with,
     model/ or the rankings_games view. It is a display-only computation
     over schedule_grid (the season-grid feature's own silver-layer view,
-    see database/migrations/0003_schedule_grid_view.sql), entirely
+    see database/schema/d1.sql), entirely
     separate from the rating model's data path.
 
 INPUT ROW SHAPE: each row is a dict (or dict-like mapping) with at least
