@@ -30,4 +30,4 @@ summary:
   current_focus: "PR 1 open for user review"
   last_completed: "T1-T6 done; review approve-with-changes fixed; rehearsal test-week-run 46581913969 green on real Supabase; 931 passed, 1 skipped"
   current_blocker: ""
-pr: {number: null, url: null, status: "not_opened"}
+pr: {number: 29, url: "https://github.com/wmentrekin/cfb-rankings/pull/29", status: "open"}
