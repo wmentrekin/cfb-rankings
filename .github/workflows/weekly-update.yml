@@ -1,5 +1,12 @@
 name: Weekly Rankings - Auto Update
 
+# DATABASE BACKEND: every step that touches the database reads DB_BACKEND from the repository
+# variable of that name (Settings > Secrets and variables > Actions > Variables). Unset means
+# `postgres` (Supabase, via the DB_* secrets); it is set to `d1` at the Cloudflare D1 cutover,
+# after which the CF_ACCOUNT_ID / CF_D1_DATABASE_ID / CF_D1_API_TOKEN secrets are used. Both
+# sets of secrets are passed so the flip (and a rollback) is a variable change, not a code
+# change. The other database workflows read the same variable.
+
 on:
   schedule:
     # Every Sunday at 07:00 UTC = 03:00 ET, ALL YEAR. Do not switch this off after the
@@ -88,6 +95,10 @@ jobs:
           DB_USER: ${{ secrets.DB_USER }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
           DB_PORT: ${{ secrets.DB_PORT }}
+          DB_BACKEND: ${{ vars.DB_BACKEND || 'postgres' }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -171,6 +182,15 @@ jobs:
           if grep -q "SEASON_END_CHECK_FAILED" output.log; then
             echo "::error::Could not tell whether the season's rankings are finished, so the run stopped before doing anything:"
             grep "SEASON_END_CHECK_FAILED" output.log
+            failed=1
+          fi
+          # Any database error -- Supabase or D1, retried and still failing, or not retryable --
+          # ends main.py with a DB_FAILURE line (database/db_failures.py) and a non-zero exit
+          # that `|| true` hides. Like INGEST_FAILURE it does not hold back the deploy hook
+          # above; it only turns the job red.
+          if grep -q "DB_FAILURE" output.log; then
+            echo "::error::Database error(s) during the run (see output.log; the run may have stopped before writing or publishing):"
+            grep "DB_FAILURE" output.log
             failed=1
           fi
           # The artifacts are in R2 at this point; only the site rebuild is missing. Re-running

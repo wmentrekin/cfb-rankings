@@ -4,9 +4,20 @@ name: Manual - Re-solve and Republish Every Published Week
 # what it does, in what order, and how to undo it.
 #
 # apply=false (the default) solves every week and writes NOTHING: no database write, no R2
-# upload, no site rebuild. apply=true rewrites the `ratings` table (after copying it to
-# `ratings_pre_2026_retune`), republishes every rankings file plus the Season Grid and Playoffs
-# files, and asks the site to rebuild.
+# upload, no site rebuild. apply=true rewrites the `ratings` table, republishes every rankings
+# file plus the Season Grid and Playoffs files, and asks the site to rebuild. It no longer copies
+# `ratings` to a backup table first.
+#
+# UNDO: on D1 (DB_BACKEND=d1) an apply run prints a line starting `UNDO POINT (D1):` just
+# before its first write, giving the UTC timestamp and the exact
+# `wrangler d1 time-travel restore ... --timestamp=...` command to run. Find it in this job's
+# log. A Time Travel restore rewinds the WHOLE database, so every later write (including any
+# weekly run in between) is reverted too and must be redone. On Postgres, restore `ratings`
+# from the latest database backup. Either way, republish the R2 files from the old model.
+#
+# A database error (Supabase or D1) ends the script with a DB_FAILURE line and a non-zero exit,
+# which fails the job here directly (the run step has no `|| true`), so the deploy hook step
+# does not run.
 #
 # It never calls CFBD and holds no CFBD key: it re-solves from the games already stored.
 
@@ -58,6 +69,10 @@ jobs:
           DB_USER: ${{ secrets.DB_USER }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
           DB_PORT: ${{ secrets.DB_PORT }}
+          DB_BACKEND: ${{ vars.DB_BACKEND || 'postgres' }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           R2_ACCOUNT_ID: ${{ github.event.inputs.apply == 'true' && secrets.R2_ACCOUNT_ID || '' }}
           R2_ACCESS_KEY_ID: ${{ github.event.inputs.apply == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
           R2_SECRET_ACCESS_KEY: ${{ github.event.inputs.apply == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}

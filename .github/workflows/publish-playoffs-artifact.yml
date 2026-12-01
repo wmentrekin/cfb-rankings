@@ -62,6 +62,10 @@ jobs:
           DB_USER: ${{ secrets.DB_USER }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
           DB_PORT: ${{ secrets.DB_PORT }}
+          DB_BACKEND: ${{ vars.DB_BACKEND || 'postgres' }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -90,6 +94,20 @@ jobs:
             --out payload.json \
             $EXTRA_ARGS > output.log 2>&1
           tail -n 200 output.log
+
+      - name: Fail job on database failure
+        # The script exits non-zero on any database error (Supabase or D1), which already fails
+        # the step above -- but that step stops before its `tail`, so the reason is only in the
+        # uploaded log. This step runs even then and puts the DB_FAILURE line (the same token
+        # weekly-update.yml greps for) on the run page, and also fails the job should a
+        # DB_FAILURE line ever appear without a non-zero exit.
+        if: always()
+        run: |
+          if [ -f output.log ] && grep -q "DB_FAILURE" output.log; then
+            echo "::error::Database error(s) during the run:"
+            grep "DB_FAILURE" output.log
+            exit 1
+          fi
 
       - name: Fail job unless the publish confirmed
         # publish_playoffs_artifact() logs-and-returns on every one of its failure paths

@@ -7,8 +7,10 @@ name: Manual Test - Weekly Rankings Run
 # write-protecting flags, so a "test" wrote real ratings over the live table. It only avoided
 # touching R2 because it happens not to hold those secrets.
 #
-# WHAT --staging PROTECTS: model results go to `rankings_test` instead of the production ratings
-# table, and both artifact publishes (rankings and schedule) are skipped outright.
+# WHAT --staging PROTECTS: the model's ratings are computed and logged (see the uploaded
+# output.log) but NO ratings rows are written anywhere -- there is no staging table any more
+# (the old `ratings_test` table is gone) -- and every artifact publish (rankings, Season Grid,
+# playoffs) is skipped outright.
 #
 # WHAT IT DOES NOT: the CFBD ingest still writes `games` and `teams` for real. That is by design
 # -- those are idempotent upserts of upstream truth, they are what the model reads, and main.py
@@ -16,6 +18,9 @@ name: Manual Test - Weekly Rankings Run
 # revert one. If you need a run that touches nothing at all, this is not that workflow.
 #
 # To produce a REAL run, use weekly-update.yml, which is the only workflow holding R2 secrets.
+#
+# It runs against whichever database the DB_BACKEND repository variable selects (unset =
+# Supabase/Postgres, `d1` after the Cloudflare D1 cutover), the same one the weekly run uses.
 
 on:
   workflow_dispatch:
@@ -55,6 +60,10 @@ jobs:
           DB_USER: ${{ secrets.DB_USER }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
           DB_PORT: ${{ secrets.DB_PORT }}
+          DB_BACKEND: ${{ vars.DB_BACKEND || 'postgres' }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
         run: |
           echo "Running main.py with year=${{ github.event.inputs.year }}, week=${{ github.event.inputs.week }} (staging)"
           uv run python main.py --year ${{ github.event.inputs.year }} --week ${{ github.event.inputs.week }} --staging > output.log 2>&1 || true
@@ -82,5 +91,12 @@ jobs:
           if grep -q "INGEST_FAILURE" output.log; then
             echo "::error::Ingest failed -- unapplied migration, or CFBD unavailable after retries:"
             grep "INGEST_FAILURE" output.log
+            exit 1
+          fi
+          # And the same DB_FAILURE token: any database error (Supabase or D1) ends main.py with
+          # a DB_FAILURE line and a non-zero exit, which `|| true` would otherwise hide.
+          if grep -q "DB_FAILURE" output.log; then
+            echo "::error::Database error(s) during the run:"
+            grep "DB_FAILURE" output.log
             exit 1
           fi
