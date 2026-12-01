@@ -1,0 +1,173 @@
+name: Manual - Compare Backends
+
+# The D1 cutover gate. See scripts/compare_backends.py for every check. Read-only on Postgres;
+# uploads nothing to R2 and never calls the site deploy hook.
+#
+# shadow=false: the full comparison only -- (a) every pipeline read, (b) an in-memory re-rate
+#   from each backend plus the Postgres re-rate against Postgres's stored ratings, (c) the
+#   rankings / Season Grid / Playoffs payloads, (d) stored ratings rows.
+# shadow=true: first runs `main.py --week <week> --no-publish` with DB_BACKEND=d1 -- a real run
+#   against D1 (CFBD ingest into D1, model, ratings written to D1) with no R2 credentials and no
+#   Postgres credentials, so it can neither publish nor touch Postgres -- then compares D1's
+#   stored ratings with Postgres's (--stored-ratings-only), then the full comparison.
+#
+# Season defaults to the current season, week to the latest week with ratings in Postgres.
+# Every check must pass before DB_BACKEND is flipped to d1. Each step fails the job when its log
+# contains DB_FAILURE, MIGRATION_MISMATCH or COMPARE_RESULT: FAIL, or the script exits non-zero.
+#
+# Concurrency: shares the weekly-rankings group so it never overlaps a weekly run. Note that
+# weekly-update.yml's own cancel-in-progress setting decides whether a weekly run arriving
+# while this one is running cancels it: start this outside the weekly run window.
+
+on:
+  workflow_dispatch:
+    inputs:
+      season:
+        description: 'Season (blank = current season)'
+        required: false
+        default: ''
+      week:
+        description: 'Week (blank = latest week with ratings in Postgres)'
+        required: false
+        default: ''
+      shadow:
+        description: 'First run main.py on D1 for the week (--no-publish), then compare stored ratings'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: weekly-rankings
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra pipeline
+
+      - name: Resolve season and week
+        id: resolve
+        shell: bash
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          SEASON_INPUT: ${{ github.event.inputs.season }}
+          WEEK_INPUT: ${{ github.event.inputs.week }}
+        run: |
+          ARGS="--resolve"
+          if [ -n "$SEASON_INPUT" ]; then ARGS="$ARGS --season $SEASON_INPUT"; fi
+          if [ -n "$WEEK_INPUT" ]; then ARGS="$ARGS --week $WEEK_INPUT"; fi
+          set +e
+          uv run python scripts/compare_backends.py $ARGS 2>&1 | tee resolve.log
+          status=${PIPESTATUS[0]}
+          set -e
+          failed=0
+          if grep -q "DB_FAILURE" resolve.log; then echo "::error::Database error while resolving the week."; failed=1; fi
+          if grep -q "MIGRATION_MISMATCH" resolve.log; then failed=1; fi
+          if grep -q "COMPARE_RESULT: FAIL" resolve.log; then failed=1; fi
+          if [ "$status" -ne 0 ]; then echo "::error::Could not resolve the season/week (no ratings in Postgres? pass week)."; failed=1; fi
+          if [ "$failed" -ne 0 ]; then exit 1; fi
+          grep -E '^(season|week)=' resolve.log >> "$GITHUB_OUTPUT"
+
+      - name: Shadow run of main.py on D1 (no publish)
+        if: ${{ github.event.inputs.shadow == 'true' }}
+        shell: bash
+        # Deliberately no Postgres secrets, no R2 secrets and no deploy hook: this run can
+        # only read and write D1 and read CFBD.
+        env:
+          API_KEY: ${{ secrets.CFBD_API_KEY }}
+          DB_BACKEND: d1
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          SEASON: ${{ steps.resolve.outputs.season }}
+          WEEK: ${{ steps.resolve.outputs.week }}
+        run: |
+          echo "Running: main.py --year $SEASON --week $WEEK --no-publish (DB_BACKEND=d1)"
+          set +e
+          uv run python main.py --year "$SEASON" --week "$WEEK" --no-publish 2>&1 | tee shadow.log
+          status=${PIPESTATUS[0]}
+          set -e
+          failed=0
+          if grep -q "DB_FAILURE" shadow.log; then echo "::error::Database error(s) in the D1 shadow run:"; grep "DB_FAILURE" shadow.log; failed=1; fi
+          if grep -q "INGEST_FAILURE" shadow.log; then echo "::error::Ingest failed in the D1 shadow run:"; grep "INGEST_FAILURE" shadow.log; failed=1; fi
+          if grep -q "MIGRATION_MISMATCH" shadow.log; then failed=1; fi
+          if grep -q "COMPARE_RESULT: FAIL" shadow.log; then failed=1; fi
+          if [ "$status" -ne 0 ]; then echo "::error::main.py exited with status $status."; failed=1; fi
+          exit $failed
+
+      - name: Compare stored ratings after the shadow run
+        if: ${{ github.event.inputs.shadow == 'true' }}
+        shell: bash
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          SEASON: ${{ steps.resolve.outputs.season }}
+          WEEK: ${{ steps.resolve.outputs.week }}
+        run: |
+          set +e
+          uv run python scripts/compare_backends.py --season "$SEASON" --week "$WEEK" --stored-ratings-only 2>&1 | tee stored.log
+          status=${PIPESTATUS[0]}
+          set -e
+          failed=0
+          if grep -q "DB_FAILURE" stored.log; then echo "::error::Database error(s) during the comparison."; failed=1; fi
+          if grep -q "MIGRATION_MISMATCH" stored.log; then failed=1; fi
+          if grep -q "COMPARE_RESULT: FAIL" stored.log; then echo "::error::D1's stored ratings differ from Postgres's."; failed=1; fi
+          if [ "$status" -ne 0 ]; then failed=1; fi
+          exit $failed
+
+      - name: Full comparison
+        shell: bash
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          SEASON: ${{ steps.resolve.outputs.season }}
+          WEEK: ${{ steps.resolve.outputs.week }}
+        run: |
+          set +e
+          uv run python scripts/compare_backends.py --season "$SEASON" --week "$WEEK" 2>&1 | tee compare.log
+          status=${PIPESTATUS[0]}
+          set -e
+          failed=0
+          if grep -q "DB_FAILURE" compare.log; then echo "::error::Database error(s) during the comparison."; failed=1; fi
+          if grep -q "MIGRATION_MISMATCH" compare.log; then failed=1; fi
+          if grep -q "COMPARE_RESULT: FAIL" compare.log; then echo "::error::Postgres and D1 differ; do not cut over."; failed=1; fi
+          if [ "$status" -ne 0 ]; then failed=1; fi
+          exit $failed
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compare-backends-logs
+          path: '*.log'
+          if-no-files-found: ignore
