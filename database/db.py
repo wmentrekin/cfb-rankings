@@ -719,11 +719,15 @@ class PostgresBackend(Backend):
     def engine(self):
         if self._engine is None:
             from sqlalchemy import create_engine  # type: ignore
+            from sqlalchemy.pool import NullPool  # type: ignore
             if self._url is None:
                 from dotenv import load_dotenv  # type: ignore
                 load_dotenv()
                 self._url = postgres_url()
-            self._engine = create_engine(self._url)
+            # NullPool: every call opens and closes its own connection, as every call site did
+            # before (create_engine + dispose per call). A pooled connection held across a long
+            # model solve could be dropped by Supabase's pooler and fail the next query.
+            self._engine = create_engine(self._url, poolclass=NullPool)
         return self._engine
 
     @_recorded
@@ -830,6 +834,20 @@ class PostgresBackend(Backend):
 # --------------------------------------------------------------------------------------------
 
 _BACKEND: Optional[Backend] = None
+
+
+def sort_rows(df: pd.DataFrame, by: Sequence[str]) -> pd.DataFrame:
+    """Rows sorted by `by` in plain code-point order, the same on every backend.
+
+    SQL ORDER BY on a text column is not portable: Supabase Postgres sorts with the
+    en_US.UTF-8 collation (case- and punctuation-insensitive, e.g. "BYU" after "Buffalo")
+    while SQLite/D1 sorts by binary order ("BYU" before "Ball State"). Measured on 2026
+    teams: 23 of 138 schools land in different positions. Reads whose row order reaches
+    the model or a published payload call this after read_df so both backends feed the
+    same order. Stable sort, index reset."""
+    if df.empty:
+        return df.reset_index(drop=True)
+    return df.sort_values(list(by), kind="mergesort").reset_index(drop=True)
 
 
 def get_backend() -> Backend:

@@ -2,7 +2,8 @@ from database.cfbd_http import cfbd_get
 import pandas as pd # type: ignore
 from dotenv import load_dotenv # type: ignore
 import os
-from sqlalchemy import create_engine # type: ignore
+
+from database import db
 
 def get_fbs_teams_by_year(year, week=None):
     """
@@ -61,25 +62,25 @@ def get_fbs_teams_by_year(year, week=None):
 def load_teams_to_db(year, week=None):
     """
     Load FBS teams for a given year into the database.
+
+    Upserts on the primary key (id, season), so re-running a season is safe: a repeat updates
+    the stored rows instead of failing on a duplicate key (it used to be a pandas to_sql append).
+    alternatenames and logos are lists (Postgres text[], D1 JSON text; see database/db.py).
     Args:
         year (int): Year of the season
         week (int, optional): Week number. Defaults to None.
+    Returns:
+        int: rows upserted.
     """
     load_dotenv()
     teams_df = get_fbs_teams_by_year(year, week)
     teams_df = teams_df.where(pd.notnull(teams_df), None)
-    db_url = (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-    engine = create_engine(db_url)
     teams_df = teams_df.rename(columns={
         'alternateNames': 'alternatenames',
         'alternateColor': 'alternatecolor',
         'countryCode': 'countrycode',
         'constructionYear': 'constructionyear'
     })
-    teams_df.to_sql("teams", engine, if_exists="append", index=False)
-    engine.dispose()
+    count = db.upsert("teams", teams_df, ["id", "season"])
     print(f"Teams for year {year} week {week} loaded into DB.")
+    return count

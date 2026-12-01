@@ -285,7 +285,8 @@ def test_build_payload_composes_fetch_helpers_and_build_schedule_payload():
     fake_team_ranks = {"Georgia Tech": 12, "Clemson": 5}
     fake_non_fbs_logos = {}
 
-    with mock.patch.object(publish_script, "_engine", return_value=mock.MagicMock()), \
+    backend = mock.MagicMock()
+    with mock.patch.object(publish_script.db, "get_backend", return_value=backend), \
          mock.patch.object(publish_script, "_fetch_schedule_grid_rows", return_value=fake_rows), \
          mock.patch.object(publish_script, "_fetch_teams_meta", return_value=fake_teams_meta), \
          mock.patch.object(publish_script, "_fetch_team_ranks", return_value=fake_team_ranks), \

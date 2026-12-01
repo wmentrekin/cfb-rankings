@@ -2,8 +2,10 @@ import argparse
 from typing import Dict, Optional
 from model.model import get_ratings
 from database.model_to_db import ratings_to_df, insert_model_results_to_db
-from database.get_games import load_games_to_db, load_upcoming_games_to_db
-from sqlalchemy.exc import CompileError, ProgrammingError  # type: ignore
+from database.get_games import GAME_COLUMNS, load_games_to_db, load_upcoming_games_to_db
+from database import db
+from database.db import DatabaseSchemaError
+from database.db_failures import report_db_failures
 from database.get_teams import load_teams_to_db
 from database.get_non_fbs_teams import load_non_fbs_teams_to_db
 from database.game_overrides import apply_game_result_overrides
@@ -13,10 +15,8 @@ from artifacts.schedule import publish_schedule_artifact
 from utils import football_day, get_cfb_week, season_start_for, setup_logging
 import season_end
 import pandas as pd #type: ignore
+import sys
 from datetime import datetime, date, timezone
-import os
-from dotenv import load_dotenv # type: ignore
-from sqlalchemy import create_engine # type: ignore
 
 def teams_exist_for_year(year):
     """
@@ -26,15 +26,7 @@ def teams_exist_for_year(year):
     Returns:
         bool: True if at least one teams row exists for that season.
     """
-    load_dotenv()
-    db_url = (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-    engine = create_engine(db_url)
-    count_df = pd.read_sql_query(f"SELECT COUNT(*) AS n FROM teams WHERE season = {year};", engine)
-    engine.dispose()
+    count_df = db.read_df("SELECT COUNT(*) AS n FROM teams WHERE season = :season;", {"season": int(year)})
     return int(count_df['n'].iloc[0]) > 0
 
 def non_fbs_logo_coverage_is_complete(year):
@@ -68,41 +60,40 @@ def non_fbs_logo_coverage_is_complete(year):
               failure -- the caller then re-ingests, which is the safe direction for a check
               whose only purpose is skipping redundant work.
     """
-    engine = None
     try:
-        load_dotenv()
-        db_url = (
-            f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-            f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-            "?sslmode=require"
+        rows_present = int(db.read_df(
+            "SELECT COUNT(*) AS n FROM non_fbs_teams WHERE season = :season;", {"season": int(year)}
+        )['n'].iloc[0])
+        # The non-FBS opponents on this season's schedules, each with its stored logos (NULL
+        # when it has no non_fbs_teams row). "Has a usable logo" -- a non-NULL, non-empty logos
+        # array, what Postgres's array_length(logos, 1) > 0 tested -- is decided in Python
+        # below, because array_length is Postgres-only and logos is text[] there but JSON text
+        # on D1; the seam hands back a list (or None) on both.
+        opponents = db.read_df(
+            "SELECT o.school AS school, n.logos AS logos FROM ("
+            "  SELECT DISTINCT sg.opponent AS school FROM schedule_grid sg "
+            "  LEFT JOIN teams t ON t.school = sg.opponent AND t.season = sg.season "
+            "  WHERE sg.season = :season AND sg.opponent IS NOT NULL AND t.school IS NULL"
+            ") o "
+            "LEFT JOIN non_fbs_teams n ON n.school = o.school AND n.season = :season "
+            "ORDER BY o.school;",
+            {"season": int(year)},
         )
-        # Built inside the try, not before it: a missing DB_PORT makes create_engine itself
-        # raise, and this function's whole contract is "False on any failure, then re-ingest".
-        # Raising here instead would be caught by main()'s handler and SKIP the ingest --
-        # exactly the opposite of the safe direction.
-        engine = create_engine(db_url)
-        counts = pd.read_sql_query(
-            "SELECT "
-            f"  (SELECT COUNT(*) FROM non_fbs_teams WHERE season = {int(year)}) AS rows_present, "
-            "  (SELECT COUNT(*) FROM ("
-            "     SELECT DISTINCT sg.opponent AS school FROM schedule_grid sg "
-            "     LEFT JOIN teams t ON t.school = sg.opponent AND t.season = sg.season "
-            f"    WHERE sg.season = {int(year)} AND sg.opponent IS NOT NULL AND t.school IS NULL"
-            "   ) o "
-            "   LEFT JOIN non_fbs_teams n "
-            f"    ON n.school = o.school AND n.season = {int(year)} "
-            "     AND n.logos IS NOT NULL AND array_length(n.logos, 1) > 0 "
-            "   WHERE n.school IS NULL) AS uncovered;",
-            engine,
-        )
-        rows_present = int(counts['rows_present'].iloc[0])
-        uncovered = int(counts['uncovered'].iloc[0])
+        uncovered = sum(1 for logos in opponents['logos'] if not _has_logo(logos))
         return rows_present > 0 and uncovered == 0
     except Exception:
         return False
-    finally:
-        if engine is not None:
-            engine.dispose()
+
+
+def _has_logo(logos) -> bool:
+    """True for a non-empty logos array. NULL (None/NaN) and an empty array are both "no logo",
+    exactly as `logos IS NOT NULL AND array_length(logos, 1) > 0` was in Postgres (array_length
+    of an empty array is NULL there, so `> 0` is not true)."""
+    if logos is None:
+        return False
+    if isinstance(logos, float) and pd.isnull(logos):
+        return False
+    return len(logos) > 0
 
 # A run delayed past more than this many week boundaries is an operational anomaly, not
 # something to silently resolve: walking back arbitrarily far lets a single stale
@@ -192,20 +183,10 @@ def resolve_target_week(year: int, today: date, season_start_override=None) -> i
         return candidate
 
     try:
-        load_dotenv()
-        db_url = (
-            f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-            f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-            "?sslmode=require"
+        games_df = db.read_df(
+            "SELECT start_date FROM games WHERE season = :season AND season_type = 'regular' ORDER BY id;",
+            {"season": int(year)},
         )
-        engine = create_engine(db_url)
-        try:
-            games_df = pd.read_sql_query(
-                f"SELECT start_date FROM games WHERE season = {int(year)} AND season_type = 'regular';",
-                engine,
-            )
-        finally:
-            engine.dispose()
 
         if games_df.empty:
             print(f"resolve_target_week: no {year} games loaded yet; using date-derived week={candidate}.")
@@ -235,8 +216,16 @@ def resolve_target_week(year: int, today: date, season_start_override=None) -> i
 # So a schema-shaped failure is separated out: it stops the run rather than publishing
 # rankings derived from data that was never loaded, and it carries a marker the workflow
 # greps for, because main.py's own exit code is invisible behind `|| true`.
+#
+# Every database backend (database/db.py) raises DatabaseSchemaError for a missing table or
+# column: on Postgres that is the CompileError/ProgrammingError this tuple used to name, on D1
+# SQLite's "no such table/column" and "has no column named".
 INGEST_FAILURE_MARKER = "INGEST_FAILURE"
-_SCHEMA_ERRORS = (CompileError, ProgrammingError)
+_SCHEMA_ERRORS = (DatabaseSchemaError,)
+
+# The columns main.py's own writes need. Checked once, before the first write of a run (plan
+# R13), so a missing migration stops the run up front instead of part-way through.
+RATINGS_COLUMNS = ("team", "rating", "wins", "losses", "ties", "season", "week")
 
 
 # From this display week on, the postseason slate is part of what the published rankings are
@@ -267,27 +256,17 @@ def regular_week_has_games(year, week) -> bool:
 
     Returns True when the check itself cannot run: a database problem will surface at the next
     step with its own error, and this guard must never be the thing that blocks a healthy run.
+    (database.db still records the error, so the run ends with DB_FAILURE and the job goes red.)
     """
-    engine = None
     try:
-        load_dotenv()
-        db_url = (
-            f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-            f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-            "?sslmode=require"
-        )
-        engine = create_engine(db_url)
-        count_df = pd.read_sql_query(
-            f"SELECT COUNT(*) AS n FROM games WHERE season = {int(year)} "
-            f"AND season_type = 'regular' AND week = {int(week)};",
-            engine,
+        count_df = db.read_df(
+            "SELECT COUNT(*) AS n FROM games WHERE season = :season "
+            "AND season_type = 'regular' AND week = :week;",
+            {"season": int(year), "week": int(week)},
         )
         return int(count_df["n"].iloc[0]) > 0
     except Exception:
         return True
-    finally:
-        if engine is not None:
-            engine.dispose()
 
 
 def _log_ingest_fetch_failure(logger, label, exc, *, stops_run):
@@ -390,8 +369,10 @@ def run_postseason_update(args, logger, state, rechoose) -> Optional[int]:
     except Exception as e:
         logger.exception("OVERRIDE_FAILURE: applying manual result overrides raised an unexpected exception. Continuing. Exception: %s", e)
 
-    if args.staging:
-        logger.info("Skipping Season Grid and Playoffs publishes because --staging was set.")
+    if not _publishing(args):
+        logger.info("Skipping Season Grid and Playoffs publishes because %s was set.", _no_publish_flag(args))
+        if getattr(args, "no_publish", False) and not args.staging:
+            logger.info("%s: --no-publish was set, so no artifact was uploaded.", NOTHING_TO_PUBLISH_MARKER)
     else:
         for label, publish in (("Schedule", publish_schedule_artifact), ("Playoffs", publish_playoffs_artifact)):
             try:
@@ -402,13 +383,64 @@ def run_postseason_update(args, logger, state, rechoose) -> Optional[int]:
     return None
 
 
+def _publishing(args) -> bool:
+    """Whether this run uploads artifacts to R2. --staging and --no-publish both turn it off."""
+    return not (args.staging or getattr(args, "no_publish", False))
+
+
+def _no_publish_flag(args) -> str:
+    return "--staging" if args.staging else "--no-publish"
+
+
+def check_write_schema(logger, staging: bool) -> bool:
+    """Check, before the first write of the run, that the tables main.py writes have the columns
+    it writes (plan R13): games always (the ingest), ratings unless --staging (which writes none).
+
+    False -- after logging INGEST_FAILURE -- on a missing table or column, so the run stops
+    before writing anything rather than part-way through. Any other database error here is left
+    for the steps that follow, which already handle it in their own way; database.db records
+    it either way, so the run still ends with DB_FAILURE.
+    """
+    tables = [("games", GAME_COLUMNS)] + ([] if staging else [("ratings", RATINGS_COLUMNS)])
+    for table, columns in tables:
+        try:
+            db.check_columns(table, columns)
+        except DatabaseSchemaError as e:
+            _log_ingest_schema_failure(logger, f"Schema check ({table})", e)
+            return False
+        except Exception as e:
+            logger.warning("Could not check the %s table's columns before writing (%s). Continuing.", table, e)
+    return True
+
+
 def main():
+    """Run the pipeline (see _run), then report any database error it hit.
+
+    Every database error -- including one a step deliberately tolerated, such as
+    regular_week_has_games treating a failed check as "has games" -- is recorded by
+    database/db.py. If there were any, a line starting with DB_FAILURE is printed to stdout at
+    the very end, like the INGEST_FAILURE and OVERRIDE_FAILURE markers, for the workflow to grep
+    (the run step ends in `|| true`, so the exit code alone is not seen there). Returns 1 in that
+    case, else 0; the __main__ block exits with it.
+    """
+    try:
+        _run()
+    finally:
+        failed = report_db_failures()
+    return 1 if failed else 0
+
+
+def _run():
     """
     Main function to run the model and handle data loading and saving.
     Args:
         year (int): Year of the season
         week (int, optional): Week number. Defaults to None.
-        staging (bool, optional): Whether to write to staging table. Defaults to False.
+        staging (bool, optional): Compute and log ratings only: no ratings rows written and no
+            artifacts published. Ingest still runs. Defaults to False.
+        no_publish (bool, optional): Ingest and write ratings as normal, but upload nothing to R2
+            (the shadow run uses it). Logs NOTHING_TO_PUBLISH so a workflow does not rebuild the
+            site. Defaults to False.
         season_start (str, optional): YYYY-MM-DD to override season start date for week calculation
     Returns:
         None
@@ -424,7 +456,8 @@ def main():
     parser = argparse.ArgumentParser(description="Run CFB QP model and prepare data for DB upload.")
     parser.add_argument('--year', type=int, default=None, help='Season year (e.g., 2024). If not provided, current year is used.')
     parser.add_argument('--week', type=int, default=None, help='Week number (optional). If omitted, computed from date.')
-    parser.add_argument('--staging', action='store_true', help='Write results to staging table (rankings_test).')
+    parser.add_argument('--staging', action='store_true', help='Compute and log ratings without writing any ratings rows or publishing anything (ingest still runs).')
+    parser.add_argument('--no-publish', action='store_true', help='Ingest and write ratings as normal, but upload nothing to R2 and log NOTHING_TO_PUBLISH so no site rebuild is triggered.')
     parser.add_argument('--season-start', type=str, default=None, help='Optional YYYY-MM-DD to override season start date for week calc.')
     args = parser.parse_args()
 
@@ -453,7 +486,18 @@ def main():
 
     # SETUP LOGGING
     logger = setup_logging(args.year, args.week)
-    logger.info("Starting model run: year=%s week=%s staging=%s", args.year, args.week, args.staging)
+    try:
+        backend_name = db.get_backend().name
+    except Exception as e:
+        # A misconfigured backend (DB_BACKEND=d1 without its CF_* settings, or an unknown value).
+        # Building it is not itself a database call, so record it for the DB_FAILURE line.
+        db.record_failure(e)
+        logger.exception("Cannot open the database (%s). Exiting before any work.", e)
+        return
+    logger.info(
+        "Starting model run: year=%s week=%s staging=%s no_publish=%s db_backend=%s",
+        args.year, args.week, args.staging, args.no_publish, backend_name,
+    )
 
     # GUARD AGAINST WEEK-0 (OR EARLIER) RUNS
     # The system doesn't produce meaningful ratings before Week 1 games have been played (week 0
@@ -500,6 +544,10 @@ def main():
     if decision.week != args.week:
         logger.info("Publishing week %s, not the date-derived week %s.", decision.week, args.week)
         args.week = decision.week
+    # Every path below writes (teams, non-FBS teams, games, ratings): check their columns first.
+    if not check_write_schema(logger, args.staging):
+        return
+
     if decision.mode == season_end.MODE_POSTSEASON:
         try:
             def rechoose():
@@ -684,45 +732,55 @@ def main():
     logger.info("\n%s", ratings_df.head(20).to_string(index=False))
 
     # INSERT TO DB
-    try:
-        insert_model_results_to_db(ratings_df, staging = args.staging)
-        logger.info("Insert complete.")
-    except Exception as ex:
-        logger.exception("Insert failed: %s", ex)
-        return
+    # --staging computes and logs the ratings above and writes none (there is no staging table).
+    if args.staging:
+        logger.info("Not writing %d rating rows because --staging was set.", len(ratings_df))
+    else:
+        try:
+            insert_model_results_to_db(ratings_df)
+            logger.info("Insert complete.")
+        except Exception as ex:
+            logger.exception("Insert failed: %s", ex)
+            return
+
+    publish_artifacts = _publishing(args)
 
     # PUBLISH RANKINGS ARTIFACT
-    if not args.staging:
+    if publish_artifacts:
         try:
             publish_rankings_artifact(args.year, args.week)
         except Exception as ex:
             logger.exception("Rankings artifact publish step failed unexpectedly: %s", ex)
     else:
-        logger.info("Skipping rankings artifact publish because --staging was set.")
+        logger.info("Skipping rankings artifact publish because %s was set.", _no_publish_flag(args))
 
     # PUBLISH SCHEDULE (SEASON GRID) ARTIFACT
     # Season-scoped, not per-week -- no `week` argument. Own try/except so a schedule-publish
     # failure never affects (or is affected by) the rankings publish above.
-    if not args.staging:
+    if publish_artifacts:
         try:
             publish_schedule_artifact(args.year)
         except Exception as ex:
             logger.exception("Schedule artifact publish step failed unexpectedly: %s", ex)
     else:
-        logger.info("Skipping schedule artifact publish because --staging was set.")
+        logger.info("Skipping schedule artifact publish because %s was set.", _no_publish_flag(args))
 
     # PUBLISH PLAYOFFS ARTIFACT
     # Season-scoped like the schedule artifact; seasons without playoff rules are skipped inside.
     # Own try/except so it can never affect (or be affected by) the publishes above.
-    if not args.staging:
+    if publish_artifacts:
         try:
             publish_playoffs_artifact(args.year)
         except Exception as ex:
             logger.exception("Playoffs artifact publish step failed unexpectedly: %s", ex)
     else:
-        logger.info("Skipping playoffs artifact publish because --staging was set.")
+        logger.info("Skipping playoffs artifact publish because %s was set.", _no_publish_flag(args))
+
+    if args.no_publish and not args.staging:
+        # Nothing went to R2, so a workflow must not rebuild the site for this run.
+        logger.info("%s: --no-publish was set, so no artifact was uploaded.", NOTHING_TO_PUBLISH_MARKER)
 
     logger.info("Run finished successfully for year=%s week=%s", args.year, args.week)
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

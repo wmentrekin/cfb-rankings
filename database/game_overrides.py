@@ -41,19 +41,15 @@ entry -- or a bad override file -- cannot take down the pipeline run that
 calls it. (main.py wraps the call in its own try/except as a second line of
 defense per K5, but this module's own contract is: never raise.)
 
-All database access goes through parameterized sqlalchemy text() executed via
-engine.begin(), following scripts/repair_unplayed_game_winners.py:110 --
-deliberately NOT get_games.py's Table(autoload_with=engine) reflection, which
-needs a live connection to reflect and so cannot be exercised in CI.
+All database access goes through the database seam (database/db.py) with bound
+parameters: one SELECT and one UPDATE per entry, so the same SQL runs on Postgres, D1
+and the in-process SQLite backend the tests use.
 """
 import json
-import os
 from pathlib import Path
 from typing import Optional
 
-from dotenv import load_dotenv  # type: ignore
-from sqlalchemy import create_engine, text  # type: ignore
-
+from database import db
 from database.game_derivations import compute_alpha, compute_margin, compute_winner
 
 DEFAULT_OVERRIDES_PATH = Path(__file__).resolve().parent / "game_result_overrides.json"
@@ -77,12 +73,12 @@ _STR_FIELDS = ("season_type", "home_team", "away_team", "reason", "declared_on")
 def _is_strict_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
-SELECT_GAME = text(
+SELECT_GAME = (
     "SELECT season, week, season_type, home_team, away_team, neutral_site "
     "FROM games WHERE id = :game_id"
 )
 
-UPDATE_GAME = text(
+UPDATE_GAME = (
     "UPDATE games "
     "SET home_score = :home_score, away_score = :away_score, "
     "winner = :winner, margin = :margin, alpha = :alpha "
@@ -90,15 +86,17 @@ UPDATE_GAME = text(
 )
 
 
-def _build_engine():
-    """Build an engine from the same DB_* env vars the rest of the repo uses."""
-    load_dotenv()
-    db_url = (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-    return create_engine(db_url)
+def _plain(value):
+    """numpy/pandas scalar -> plain Python, so comparisons and failure messages read as before."""
+    if value is None:
+        return None
+    try:
+        import pandas as pd  # type: ignore
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return value.item() if hasattr(value, "item") else value
 
 
 def load_overrides(path: Optional[str] = None) -> list:
@@ -161,7 +159,7 @@ def overrides_for_season(overrides: list, season: int) -> list:
     return [entry for entry in overrides if entry["season"] == season]
 
 
-def apply_game_result_overrides(year: int, engine=None) -> dict:
+def apply_game_result_overrides(year: int, backend: Optional["db.Backend"] = None) -> dict:
     """Apply every override declared for `year` against the stored `games` rows.
 
     Re-derives winner/margin/alpha from the override's declared scores (not
@@ -180,6 +178,10 @@ def apply_game_result_overrides(year: int, engine=None) -> dict:
     the only signal that distinguishes a fat-fingered season from the correct
     steady state once the year rolls over. Additive alongside
     `skipped_other_season`, which existing callers keep reading unchanged.
+
+    `backend` defaults to the process-wide database backend (database.db.get_backend()); tests
+    pass a db.LocalSQLiteBackend. Each entry is one SELECT then one UPDATE; the UPDATE sets
+    absolute values derived from the entry, so it is safe to repeat (idempotent=True).
     """
     try:
         all_overrides = load_overrides()
@@ -199,62 +201,55 @@ def apply_game_result_overrides(year: int, engine=None) -> dict:
 
     applied: list = []
     failures: list = []
-    owns_engine = engine is None
-    engine_built = False
 
     try:
-        if engine is None:
-            engine = _build_engine()
-            engine_built = True
+        if backend is None:
+            backend = db.get_backend()
 
         for entry in season_overrides:
             game_id = entry.get("game_id")
             try:
-                with engine.begin() as conn:
-                    row = conn.execute(SELECT_GAME, {"game_id": game_id}).mappings().first()
-                    if row is None:
-                        raise LookupError(f"no games row found for id={game_id}")
+                found = backend.read_df(SELECT_GAME, {"game_id": game_id})
+                if found.empty:
+                    raise LookupError(f"no games row found for id={game_id}")
+                row = {k: _plain(v) for k, v in found.iloc[0].to_dict().items()}
 
-                    mismatches = [f for f in IDENTITY_FIELDS if row[f] != entry[f]]
-                    if mismatches:
-                        detail = "; ".join(
-                            f"{f}: stored={row[f]!r} override={entry[f]!r}" for f in mismatches
-                        )
-                        raise ValueError(f"identity mismatch on {mismatches}: {detail}")
+                mismatches = [f for f in IDENTITY_FIELDS if row[f] != entry[f]]
+                if mismatches:
+                    detail = "; ".join(
+                        f"{f}: stored={row[f]!r} override={entry[f]!r}" for f in mismatches
+                    )
+                    raise ValueError(f"identity mismatch on {mismatches}: {detail}")
 
-                    home_score = entry["home_score"]
-                    away_score = entry["away_score"]
-                    neutral_site = row["neutral_site"]  # K7: from the stored row, never the entry
-                    winner = compute_winner(entry["home_team"], entry["away_team"], home_score, away_score)
-                    margin = compute_margin(home_score, away_score)
-                    alpha = float(compute_alpha(entry["home_team"], winner, neutral_site))
+                home_score = entry["home_score"]
+                away_score = entry["away_score"]
+                neutral_site = row["neutral_site"]  # K7: from the stored row, never the entry
+                winner = compute_winner(entry["home_team"], entry["away_team"], home_score, away_score)
+                margin = compute_margin(home_score, away_score)
+                alpha = float(compute_alpha(entry["home_team"], winner, neutral_site))
 
-                    conn.execute(UPDATE_GAME, {
-                        "game_id": game_id,
-                        "home_score": home_score,
-                        "away_score": away_score,
-                        "winner": winner,
-                        "margin": margin,
-                        "alpha": alpha,
-                    })
+                backend.execute(UPDATE_GAME, {
+                    "game_id": game_id,
+                    "home_score": home_score,
+                    "away_score": away_score,
+                    "winner": winner,
+                    "margin": margin,
+                    "alpha": alpha,
+                }, idempotent=True)
                 applied.append(game_id)
             except Exception as exc:
                 failures.append({"game_id": game_id, "reason": str(exc)})
     except Exception as exc:
         # Anything that escapes the per-entry try above is a whole-run problem -- most
-        # realistically _build_engine() itself failing (e.g. a DB_* env var missing or the
-        # database unreachable). BEHAVIOR CHANGE (cycle-1 review item 3): this used to sit
-        # outside the try entirely, so it raised straight out of this function -- violating
+        # realistically building the database backend itself failing (e.g. a required
+        # environment variable missing). BEHAVIOR CHANGE (cycle-1 review item 3): this used to
+        # sit outside the try entirely, so it raised straight out of this function -- violating
         # the "never raises" contract documented above, even though main.py's own try/except
         # happened to catch it anyway. Folded into `failures` here instead, so a transient
-        # Postgres outage now reds the weekly job via OVERRIDE_FAILURE, where it previously
-        # logged main.py's generic warning and returned green. That is a deliberate
-        # improvement, not a side effect: an unreachable database silently leaving every
+        # database outage reds the weekly job via OVERRIDE_FAILURE rather than logging main.py's
+        # generic warning and returning green. An unreachable database silently leaving every
         # override unapplied is exactly the kind of failure this feature exists to surface.
         failures.append({"game_id": None, "reason": f"could not apply overrides: {exc}"})
-    finally:
-        if owns_engine and engine_built and engine is not None:
-            engine.dispose()
 
     return {
         "applied": applied,

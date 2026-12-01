@@ -62,7 +62,6 @@ Usage:
 """
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -70,8 +69,8 @@ from pathlib import Path
 # `database` isn't importable without this.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from sqlalchemy import create_engine, text  # type: ignore  # noqa: E402
-
+from database import db  # noqa: E402
+from database.db_failures import run_with_db_failure_check  # noqa: E402
 from database.get_games import get_games_by_year_week, load_games_to_db  # noqa: E402
 
 # Matches the bounds used by scripts/publish_season_schedule_artifact.py: a typo'd season
@@ -82,29 +81,34 @@ MAX_SEASON = 2100
 VALID_SEASON_TYPES = ("regular", "postseason")
 
 
-def _engine():
-    url = (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-    return create_engine(url)
+# Ids per `IN (...)` statement: D1 binds at most 100 parameters per statement.
+IDS_PER_QUERY = 100
 
 
-def _existing_ids(engine, game_ids):
+def _existing_ids(game_ids, backend=None):
     """The subset of `game_ids` already present in `games`. Empty input short-circuits without
-    a query -- an `IN ()` with no elements is a syntax error in Postgres, not an empty set."""
-    if not game_ids:
+    a query -- an `IN ()` with no elements is a syntax error in Postgres and SQLite, not an
+    empty set. Larger inputs are read in chunks of IDS_PER_QUERY ids (`id IN (?, ?, ...)`, which
+    runs on every backend; Postgres's `= ANY(:ids)` does not run on D1)."""
+    ids = list(dict.fromkeys(int(i) for i in game_ids))
+    if not ids:
         return set()
-    with engine.connect() as conn:
-        rows = conn.execute(
-            text("SELECT id FROM games WHERE id = ANY(:ids)"),
-            {"ids": list(game_ids)},
-        ).fetchall()
-    return {r[0] for r in rows}
+    backend = backend if backend is not None else db.get_backend()
+    found = set()
+    for start in range(0, len(ids), IDS_PER_QUERY):
+        chunk = ids[start:start + IDS_PER_QUERY]
+        placeholders = ", ".join("?" for _ in chunk)
+        df = backend.read_df(f"SELECT id FROM games WHERE id IN ({placeholders}) ORDER BY id", chunk)
+        found.update(int(i) for i in df["id"].tolist())
+    return found
 
 
 def main() -> int:
+    """Run the back-fill; a database error anywhere ends it with DB_FAILURE and a non-zero exit."""
+    return run_with_db_failure_check(_main)
+
+
+def _main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--season", type=int, required=True)
     parser.add_argument(
@@ -141,9 +145,8 @@ def main() -> int:
         print(f"CFBD returned NO games for {slice_desc}. Nothing to back-fill.")
         return 1
 
-    engine = _engine()
     fetched_ids = [int(i) for i in games_df["id"].tolist()]
-    existing = _existing_ids(engine, fetched_ids)
+    existing = _existing_ids(fetched_ids)
 
     print(f"\nCFBD returned {len(games_df)} game(s) for {slice_desc}:\n")
     new_count = 0
@@ -170,7 +173,7 @@ def main() -> int:
 
     # load_games_to_db returns None and raises only on a DB/HTTP error, so a clean return
     # does not by itself prove the rows are in the table. Read them back.
-    landed = _existing_ids(engine, fetched_ids)
+    landed = _existing_ids(fetched_ids)
     missing = sorted(set(fetched_ids) - landed)
     if missing:
         print(f"ERROR: {len(missing)} row(s) are NOT in `games` after the upsert: {missing}")

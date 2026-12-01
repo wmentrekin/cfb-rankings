@@ -1,8 +1,6 @@
 import pandas as pd # type: ignore
-from dotenv import load_dotenv # type: ignore
+from database import db
 from model.connectivity import compute_connectivity_index
-import os
-from sqlalchemy import create_engine # type: ignore
 
 def process_game_data(games_df, fbs_teams_df):
     """
@@ -110,20 +108,15 @@ def get_games_by_year_week(year, week=None):
     Returns:
         pd.DataFrame: DataFrame containing game data.
     """
-    load_dotenv()
-    db_url = (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-    engine = create_engine(db_url)
     if week:
-        query = f"SELECT * FROM rankings_games WHERE season = {year} AND week <= {week};"
-    else:
-        query = f"SELECT * FROM rankings_games WHERE season = {year};"
-    df = pd.read_sql_query(query, engine)
-    engine.dispose()
-    return df
+        return db.read_df(
+            "SELECT * FROM rankings_games WHERE season = :season AND week <= :week ORDER BY id;",
+            {"season": int(year), "week": int(week)},
+        )
+    return db.read_df(
+        "SELECT * FROM rankings_games WHERE season = :season ORDER BY id;",
+        {"season": int(year)},
+    )
 
 def get_fbs_teams_by_year(year):
     """
@@ -133,17 +126,13 @@ def get_fbs_teams_by_year(year):
     Returns:
         pd.DataFrame: DataFrame containing FBS team data.
     """
-    load_dotenv()
-    db_url = (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
+    return db.sort_rows(
+        db.read_df(
+            "SELECT * FROM teams WHERE season = :season ORDER BY school;",
+            {"season": int(year)},
+        ),
+        ["school"],
     )
-    engine = create_engine(db_url)
-    query = f"SELECT * FROM teams WHERE season = {year};"
-    df = pd.read_sql_query(query, engine)
-    engine.dispose()
-    return df
 
 def get_data_by_year_up_to_week(year, week = None):
     """

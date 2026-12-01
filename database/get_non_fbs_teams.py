@@ -2,8 +2,8 @@ from database.cfbd_http import cfbd_get
 import pandas as pd # type: ignore
 from dotenv import load_dotenv # type: ignore
 import os
-from sqlalchemy import create_engine, Table, MetaData # type: ignore
-from sqlalchemy.dialects.postgresql import insert # type: ignore
+
+from database import db
 
 # Valid classification values CFBD documents today: fbs, fcs, ii, ii/iii, iii.
 # This module keeps everything EXCEPT fbs -- fbs rows belong exclusively to
@@ -99,28 +99,9 @@ def load_non_fbs_teams_to_db(year):
     teams_df = teams_df.where(pd.notnull(teams_df), None)
     teams_df = teams_df.rename(columns={'alternateColor': 'alternatecolor'})
 
-    db_url = (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-    engine = create_engine(db_url)
-    metadata = MetaData()
-    table = Table('non_fbs_teams', metadata, autoload_with=engine)
-
-    with engine.begin() as conn:
-        for _, row in teams_df.iterrows():
-            stmt = insert(table).values(**row.to_dict())
-            update_dict = {
-                c: getattr(stmt.excluded, c)
-                for c in teams_df.columns if c not in ('season', 'school')
-            }
-            stmt = stmt.on_conflict_do_update(
-                index_elements=['season', 'school'],
-                set_=update_dict,
-            )
-            conn.execute(stmt)
-    engine.dispose()
+    # Upsert on (season, school); every other column is updated on conflict. logos is a list:
+    # Postgres stores it as text[] as before, D1 as JSON text (database/db.py).
+    db.upsert("non_fbs_teams", teams_df, ["season", "school"])
 
     print(f"Non-FBS teams for year {year} loaded into DB (upsert completed): {total} stored.")
     if with_logos == 0:

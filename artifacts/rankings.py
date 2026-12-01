@@ -4,6 +4,8 @@ import pandas as pd  # type: ignore
 from typing import Optional
 from datetime import datetime, timezone
 
+from database import db
+
 # Reuse the same logger name main.py configures via utils.setup_logging, so warnings from this
 # module surface through the pipeline's existing stdout/file handlers when run via main.py, and
 # still fall back to Python's default stderr handler when this module is used standalone.
@@ -28,42 +30,61 @@ CONFERENCE_DISPLAY_NAMES = {
 }
 
 
-def get_ratings_with_conference(engine, year, week) -> pd.DataFrame:
+def _backend(backend):
+    """The backend to read from: the one passed in, else the process-wide database.db backend."""
+    return backend if backend is not None else db.get_backend()
+
+
+def get_ratings_with_conference(backend, year, week) -> pd.DataFrame:
     """
     Fetch ratings for a given season/week joined with the teams table to add conference.
     Args:
-        engine: SQLAlchemy engine to query with.
+        backend: database.db backend to query (None means db.get_backend()).
         year (int): Season year.
         week (int): Week number.
     Returns:
-        pd.DataFrame: Columns team, rating, wins, losses, ties, season, week, conference, logos.
+        pd.DataFrame: Columns team, rating, wins, losses, ties, season, week, conference, logos,
+                      ordered by team.
     """
     query = (
         "SELECT r.team, r.rating, r.wins, r.losses, r.ties, r.season, r.week, t.conference, t.logos "
         "FROM ratings r "
         "LEFT JOIN teams t ON r.team = t.school AND r.season = t.season "
-        f"WHERE r.season = {year} AND r.week = {week};"
+        "WHERE r.season = :season AND r.week = :week "
+        "ORDER BY r.team;"
     )
-    df = pd.read_sql_query(query, engine)
-    return df
+    return db.sort_rows(
+        _backend(backend).read_df(query, {"season": int(year), "week": int(week)}), ["team"]
+    )
 
 
-def previous_week_with_data(engine, year, week) -> Optional[int]:
+def previous_week_with_data(backend, year, week) -> Optional[int]:
     """
     Find the most recent week strictly before the given week in the same season that has ratings data.
     Args:
-        engine: SQLAlchemy engine to query with.
+        backend: database.db backend to query (None means db.get_backend()).
         year (int): Season year.
         week (int): Current week number.
     Returns:
         Optional[int]: The most recent prior week with ratings data, or None if there isn't one.
     """
-    query = f"SELECT MAX(week) AS week FROM ratings WHERE season = {year} AND week < {week};"
-    df = pd.read_sql_query(query, engine)
+    query = "SELECT MAX(week) AS week FROM ratings WHERE season = :season AND week < :week;"
+    df = _backend(backend).read_df(query, {"season": int(year), "week": int(week)})
     value = df["week"].iloc[0]
     if pd.isnull(value):
         return None
     return int(value)
+
+
+def load_rankings_payload(year, week, backend=None) -> dict:
+    """Read-only: read the week's ratings (and the previous rated week's, for delta) and build the
+    rankings artifact payload -- exactly what publish_rankings_artifact uploads. May raise on a
+    database error; the publisher wraps it."""
+    current_df = get_ratings_with_conference(backend, year, week)
+    prev_week: Optional[int] = previous_week_with_data(backend, year, week)
+    previous_df = get_ratings_with_conference(backend, year, prev_week) if prev_week is not None else None
+    ranked_df = compute_rank_and_delta(current_df, previous_df)
+    return build_payload(year, week, ranked_df)
 
 
 def compute_rank_and_delta(current_df: pd.DataFrame, previous_df: Optional[pd.DataFrame]) -> pd.DataFrame:

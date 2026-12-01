@@ -7,9 +7,9 @@ that fetched nothing at all would also satisfy "dry run writes nothing", for the
 A dry run whose whole job is to show you what WOULD be written is worthless if it silently
 shows you nothing.
 
-Every CFBD/DB collaborator (`get_games_by_year_week`, `load_games_to_db`, `_engine`,
-`_existing_ids`) is mocked, so these run with no network or database, matching the rest of
-this suite.
+Every CFBD/DB collaborator (`get_games_by_year_week`, `load_games_to_db`, `_existing_ids`)
+is mocked, so these run with no network or database, matching the rest of this suite.
+`_existing_ids` itself is tested against an in-process db.LocalSQLiteBackend.
 
 Run: python -m pytest tests/ -q
 """
@@ -57,13 +57,12 @@ def _run(argv, fetch_return, existing=frozenset(), landed=None):
     calls = {}
     existing_seq = [set(existing), landed_set]
 
-    def fake_existing_ids(engine, game_ids):
+    def fake_existing_ids(game_ids):
         return existing_seq.pop(0) if existing_seq else set()
 
     with mock.patch.object(sys, "argv", ["backfill_games.py"] + argv), \
             mock.patch.object(backfill, "get_games_by_year_week", return_value=fetch_return) as fetch, \
             mock.patch.object(backfill, "load_games_to_db") as load, \
-            mock.patch.object(backfill, "_engine", return_value=mock.Mock()), \
             mock.patch.object(backfill, "_existing_ids", side_effect=fake_existing_ids):
         code = backfill.main()
         calls["fetch"] = fetch
@@ -156,11 +155,32 @@ def test_existing_row_is_reported_as_existing_not_new(capsys):
 
 
 def test_existing_ids_short_circuits_on_empty_input():
-    """`id = ANY(:ids)` with an empty list is fine, but the short-circuit means an empty
-    fetch never opens a connection at all -- assert it does not touch the engine."""
-    engine = mock.Mock()
-    assert backfill._existing_ids(engine, []) == set()
-    engine.connect.assert_not_called()
+    """`IN ()` with no elements is a syntax error, so the short-circuit means an empty fetch
+    never queries at all -- assert it does not touch the backend."""
+    backend = mock.Mock()
+    assert backfill._existing_ids([], backend=backend) == set()
+    backend.read_df.assert_not_called()
+
+
+def test_existing_ids_reads_in_chunks_of_at_most_100_ids():
+    """D1 binds at most 100 parameters per statement: 250 ids must go out as 100 + 100 + 50, and
+    the union of the chunks must be exactly the stored subset."""
+    from database import db
+
+    backend = db.LocalSQLiteBackend()
+    stored = list(range(1000, 1250, 2))  # every other id of the 250 asked about
+    backend.connection.executemany("INSERT INTO games (id) VALUES (?)", [(i,) for i in stored])
+    seen = []
+    real_read_df = backend.read_df
+
+    def spy(sql, params=None):
+        seen.append(len(params))
+        return real_read_df(sql, params)
+
+    backend.read_df = spy
+    asked = list(range(1000, 1250))
+    assert backfill._existing_ids(asked, backend=backend) == set(stored)
+    assert seen == [100, 100, 50]
 
 
 if __name__ == "__main__":

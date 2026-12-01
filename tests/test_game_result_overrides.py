@@ -2,9 +2,10 @@
 database/game_derivations.py, database/game_result_overrides.json).
 
 No live database and no network: `apply_game_result_overrides` accepts an injectable
-`engine`, so these tests exercise the real parameterized text() SQL against a private
-in-memory SQLite database rather than mocking the SQL layer -- the same statements run
-against Postgres in production run here unmodified.
+database `backend`, so these tests exercise the real parameterized SQL against a private
+in-memory db.LocalSQLiteBackend (the real D1 schema, through the same seam and value
+conversion the D1 backend uses) rather than mocking the SQL layer -- the same statements
+run against Postgres and D1 in production run here unmodified.
 
 The design and acceptance criteria this file covers are described in
 database/game_overrides.py's own docstring, which also documents the override entry format.
@@ -21,10 +22,9 @@ from pathlib import Path
 
 import pandas as pd  # noqa: E402
 from pandas.testing import assert_series_equal  # noqa: E402
-from sqlalchemy import create_engine, text  # noqa: E402
-from sqlalchemy.pool import StaticPool  # noqa: E402
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from database import db  # noqa: E402
 
 import database.game_overrides as game_overrides  # noqa: E402
 from database.game_derivations import compute_alpha, compute_margin, compute_winner  # noqa: E402
@@ -37,38 +37,33 @@ REQUIRED_ENTRY_FIELDS = {
 
 
 # ---------------------------------------------------------------------------
-# Fake `games` table: a private in-memory SQLite database, shared across the
-# connections apply_game_result_overrides opens via engine.begin() (StaticPool
-# keeps them on the one real connection -- plain "sqlite:///:memory:" hands
-# out a fresh, empty database per connection). No live database, no network.
+# Fake `games` table: a private in-memory LocalSQLiteBackend loaded with the real
+# database/schema/d1.sql. Passed to apply_game_result_overrides as `backend`, never
+# installed process-wide. No live database, no network.
 # ---------------------------------------------------------------------------
-def _make_engine(rows):
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+_GAME_COLUMNS = (
+    "id", "season", "week", "season_type", "home_team", "away_team",
+    "home_score", "away_score", "neutral_site", "winner", "margin", "alpha",
+)
+
+
+def _make_backend(rows):
+    backend = db.LocalSQLiteBackend()
+    for row in rows:
+        backend.connection.execute(
+            f"INSERT INTO games ({', '.join(_GAME_COLUMNS)}) "
+            f"VALUES ({', '.join('?' for _ in _GAME_COLUMNS)})",
+            [row[c] for c in _GAME_COLUMNS],
+        )
+    return backend
+
+
+def _fetch(backend, game_id):
+    cur = backend.connection.execute(
+        f"SELECT {', '.join(_GAME_COLUMNS)} FROM games WHERE id = ?", [game_id]
     )
-    with engine.begin() as conn:
-        conn.execute(text(
-            "CREATE TABLE games ("
-            "id INTEGER PRIMARY KEY, season INTEGER, week INTEGER, season_type TEXT, "
-            "home_team TEXT, away_team TEXT, home_score INTEGER, away_score INTEGER, "
-            "neutral_site INTEGER, winner TEXT, margin INTEGER, alpha REAL)"
-        ))
-        for row in rows:
-            conn.execute(text(
-                "INSERT INTO games (id, season, week, season_type, home_team, away_team, "
-                "home_score, away_score, neutral_site, winner, margin, alpha) VALUES "
-                "(:id, :season, :week, :season_type, :home_team, :away_team, :home_score, "
-                ":away_score, :neutral_site, :winner, :margin, :alpha)"
-            ), row)
-    return engine
-
-
-def _fetch(engine, game_id):
-    with engine.begin() as conn:
-        row = conn.execute(text("SELECT * FROM games WHERE id = :id"), {"id": game_id}).mappings().first()
-    return dict(row)
+    values = cur.fetchone()
+    return dict(zip(_GAME_COLUMNS, values))
 
 
 @contextlib.contextmanager
@@ -196,14 +191,14 @@ def test_seeded_entry_yields_expected_winner_margin_alpha():
 def test_seeded_entry_applied_end_to_end_against_a_stored_row():
     entry = _override_entry()
     stored = _stored_row_matching(entry)  # pre-override: Michigan 13, Western Michigan 12
-    engine = _make_engine([stored])
+    backend = _make_backend([stored])
 
     with _with_overrides([entry]):
-        result = apply_game_result_overrides(2026, engine=engine)
+        result = apply_game_result_overrides(2026, backend=backend)
 
     assert result["applied"] == [401858428]
     assert result["failures"] == []
-    row = _fetch(engine, 401858428)
+    row = _fetch(backend, 401858428)
     assert row["home_score"] == 7
     assert row["away_score"] == 12
     assert row["winner"] == "Western Michigan"
@@ -219,15 +214,15 @@ def _assert_mismatch_is_a_failure(field, wrong_value):
     entry = _override_entry()
     stored = _stored_row_matching(entry)
     stored[field] = wrong_value
-    engine = _make_engine([stored])
+    backend = _make_backend([stored])
 
     with _with_overrides([entry]):
-        result = apply_game_result_overrides(entry["season"], engine=engine)
+        result = apply_game_result_overrides(entry["season"], backend=backend)
 
     assert result["applied"] == [], f"a {field} mismatch must not be applied"
     assert len(result["failures"]) == 1, f"a {field} mismatch must be reported exactly once"
     assert result["failures"][0]["game_id"] == entry["game_id"]
-    row = _fetch(engine, entry["game_id"])
+    row = _fetch(backend, entry["game_id"])
     assert row["home_score"] == stored["home_score"], f"a {field} mismatch must write nothing"
     assert row["away_score"] == stored["away_score"]
     assert row["winner"] == stored["winner"]
@@ -259,15 +254,15 @@ def test_identity_mismatch_on_away_team_writes_nothing_and_is_reported():
 def test_wrong_season_entry_is_a_silent_noop():
     entry = _override_entry()  # season 2026
     stored = _stored_row_matching(entry)
-    engine = _make_engine([stored])
+    backend = _make_backend([stored])
 
     with _with_overrides([entry]):
-        result = apply_game_result_overrides(2025, engine=engine)  # a different season
+        result = apply_game_result_overrides(2025, backend=backend)  # a different season
 
     assert result["applied"] == []
     assert result["failures"] == [], "a wrong-season entry must be a no-op, not a failure"
     assert result["skipped_other_season"] == 1
-    row = _fetch(engine, entry["game_id"])
+    row = _fetch(backend, entry["game_id"])
     assert row["home_score"] == stored["home_score"], "wrong-season entry must not touch the row"
 
 
@@ -302,8 +297,8 @@ def test_apply_reports_a_failure_for_a_missing_override_file_without_crashing():
     original_path = game_overrides.DEFAULT_OVERRIDES_PATH
     game_overrides.DEFAULT_OVERRIDES_PATH = Path("/nonexistent/does-not-exist.json")
     try:
-        engine = _make_engine([])
-        result = apply_game_result_overrides(2026, engine=engine)
+        backend = _make_backend([])
+        result = apply_game_result_overrides(2026, backend=backend)
     finally:
         game_overrides.DEFAULT_OVERRIDES_PATH = original_path
 
@@ -319,13 +314,13 @@ def test_apply_reports_a_failure_for_a_missing_override_file_without_crashing():
 def test_applying_twice_is_idempotent():
     entry = _override_entry()
     stored = _stored_row_matching(entry)  # pre-override: Michigan 13, Western Michigan 12
-    engine = _make_engine([stored])
+    backend = _make_backend([stored])
 
     with _with_overrides([entry]):
-        first = apply_game_result_overrides(2026, engine=engine)
-        row_after_first = _fetch(engine, entry["game_id"])
-        second = apply_game_result_overrides(2026, engine=engine)
-        row_after_second = _fetch(engine, entry["game_id"])
+        first = apply_game_result_overrides(2026, backend=backend)
+        row_after_first = _fetch(backend, entry["game_id"])
+        second = apply_game_result_overrides(2026, backend=backend)
+        row_after_second = _fetch(backend, entry["game_id"])
 
     assert first["applied"] == [entry["game_id"]]
     assert second["applied"] == [entry["game_id"]], "the second pass must also apply cleanly"
@@ -355,13 +350,13 @@ def test_neutral_site_is_read_from_the_stored_row_not_hardcoded():
         "home_score": 20, "away_score": 24, "neutral_site": 1,
         "winner": "Alabama", "margin": 4, "alpha": 1.2,
     }
-    engine = _make_engine([stored])
+    backend = _make_backend([stored])
 
     with _with_overrides([entry]):
-        result = apply_game_result_overrides(2026, engine=engine)
+        result = apply_game_result_overrides(2026, backend=backend)
 
     assert result["applied"] == [999001]
-    row = _fetch(engine, 999001)
+    row = _fetch(backend, 999001)
     assert row["winner"] == "Florida State"
     assert row["alpha"] == 1.0, "neutral_site=True (from the stored row) must give alpha=1.0"
 
@@ -479,7 +474,8 @@ TARGET_CALL_NAMES = INGEST_CALL_NAMES + ("apply_game_result_overrides", "get_rat
 def _main_call_order():
     main_py = Path(__file__).resolve().parent.parent / "main.py"
     tree = ast.parse(main_py.read_text())
-    main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    # The pipeline body lives in main._run (main.main wraps it with the DB_FAILURE report).
+    main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run")
     order = []
     for node in ast.walk(main_fn):
         if isinstance(node, ast.Call):
@@ -552,10 +548,10 @@ def test_override_failure_token_matches_between_main_and_workflows():
 # ===========================================================================
 def test_absent_game_id_reports_an_intelligible_failure():
     entry = _override_entry()
-    engine = _make_engine([])  # no games rows at all
+    backend = _make_backend([])  # no games rows at all
 
     with _with_overrides([entry]):
-        result = apply_game_result_overrides(2026, engine=engine)
+        result = apply_game_result_overrides(2026, backend=backend)
 
     assert result["applied"] == []
     assert len(result["failures"]) == 1
@@ -565,7 +561,7 @@ def test_absent_game_id_reports_an_intelligible_failure():
 
 # ===========================================================================
 # Fix cycle 1, item 8: a bad entry must not block a good one -- pins the
-# per-entry-transaction design (one engine.begin() per override, not one for
+# per-entry design (one SELECT/UPDATE per override, not one transaction for
 # the whole season, which would roll back good overrides alongside bad ones).
 # ===========================================================================
 def test_multi_entry_partial_failure_does_not_block_a_good_entry():
@@ -586,15 +582,15 @@ def test_multi_entry_partial_failure_does_not_block_a_good_entry():
         "winner": "Iowa State", "margin": 11, "alpha": 1.2,
     }
 
-    engine = _make_engine([bad_stored, good_stored])
+    backend = _make_backend([bad_stored, good_stored])
     with _with_overrides([bad_entry, good_entry]):
-        result = apply_game_result_overrides(2026, engine=engine)
+        result = apply_game_result_overrides(2026, backend=backend)
 
     assert result["applied"] == [999002], "the good entry must still apply despite the bad one"
     assert len(result["failures"]) == 1
     assert result["failures"][0]["game_id"] == bad_entry["game_id"]
 
-    good_row = _fetch(engine, 999002)
+    good_row = _fetch(backend, 999002)
     assert good_row["home_score"] == 24
     assert good_row["winner"] == "Iowa"
 

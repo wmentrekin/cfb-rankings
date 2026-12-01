@@ -803,3 +803,20 @@ def test_postgres_upsert_builds_on_conflict_statements(sa_sqlite_backend, monkey
     executed.clear()
     b.upsert("ratings", [{"team": "A", "season": 2025, "week": 1}], ["team", "season", "week"])
     assert "ON CONFLICT (team, season, week) DO NOTHING" in executed[0]
+
+
+def test_sort_rows_is_code_point_order_whatever_the_backend_returned():
+    # Supabase's en_US.UTF-8 collation returns this order; SQLite's binary order differs.
+    # sort_rows must give one answer for both.
+    collated = pd.DataFrame({"school": ["Ball State", "Boise State", "BYU", "Liberty", "LSU", "San José State", "SMU"],
+                             "n": range(7)})
+    binary = collated.iloc[[2, 0, 1, 4, 3, 6, 5]].reset_index(drop=True)
+    a = db.sort_rows(collated, ["school"])
+    b = db.sort_rows(binary, ["school"])
+    pd.testing.assert_frame_equal(a, b)
+    assert list(a["school"]) == ["BYU", "Ball State", "Boise State", "LSU", "Liberty", "SMU", "San José State"]
+
+
+def test_sort_rows_empty_frame_keeps_columns():
+    out = db.sort_rows(pd.DataFrame(columns=["team", "rating"]), ["team"])
+    assert list(out.columns) == ["team", "rating"] and out.empty

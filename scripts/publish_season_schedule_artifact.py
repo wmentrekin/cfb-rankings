@@ -41,10 +41,10 @@ is a single read-only `get_object` on the key it just wrote, to verify the round
 
 CREDENTIALS REQUIRED
 ---------------------
-  default (no --publish):  DB_HOST / DB_PORT / DB_USER / DB_PASSWORD / DB_NAME only
-                            (read-only queries against schedule_grid, teams, ratings,
-                            non_fbs_teams).
-  --publish:                the same DB_* set, plus R2_ACCOUNT_ID / R2_ACCESS_KEY_ID /
+  default (no --publish):  the database settings for DB_BACKEND only (DB_* for Postgres,
+                            CF_* for D1): read-only queries against schedule_grid, teams,
+                            ratings, non_fbs_teams.
+  --publish:                the same database settings, plus R2_ACCOUNT_ID / R2_ACCESS_KEY_ID /
                             R2_SECRET_ACCESS_KEY / R2_BUCKET_NAME -- both
                             publish_schedule_artifact's own requirement (see
                             artifacts/r2.py's get_r2_client()) and this script's own
@@ -68,9 +68,6 @@ from pathlib import Path
 # importable without it.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from dotenv import load_dotenv  # type: ignore  # noqa: E402
-from sqlalchemy import create_engine  # type: ignore  # noqa: E402
-
 from artifacts.schedule import (  # noqa: E402
     CFP_SLOTS,
     CONF_CHAMPIONSHIP_SLOT,
@@ -81,6 +78,8 @@ from artifacts.schedule import (  # noqa: E402
     _fetch_team_ranks,
     _fetch_teams_meta,
 )
+from database import db  # noqa: E402
+from database.db_failures import run_with_db_failure_check  # noqa: E402
 
 # The four _fetch_* imports above are underscore-prefixed internals of artifacts/schedule.py,
 # not a stable public API -- importing them here is a deliberate, narrow coupling, not an
@@ -97,15 +96,6 @@ from artifacts.schedule import (  # noqa: E402
 # DB/R2 work: those all parse fine as plain ints (argparse's type=int has no range of its
 # own) and, left unchecked, build and "publish" an empty-but-successful-looking artifact.
 MIN_SEASON = 2000
-
-
-def _engine():
-    load_dotenv()
-    return create_engine(
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
 
 
 def _validate_season(season: int) -> None:
@@ -135,21 +125,19 @@ def _validate_payload_has_conferences(payload: dict) -> None:
 def _build_payload(season: int) -> dict:
     """Read-only. Composes the same fetch + build calls publish_schedule_artifact makes
     internally, so this always reflects exactly what that function would upload."""
-    engine = _engine()
+    backend = db.get_backend()
+    rows = _fetch_schedule_grid_rows(backend, season)
+    teams_meta = _fetch_teams_meta(backend, season)
+    team_ranks = _fetch_team_ranks(backend, season)
+    # Supplementary and non-fatal, matching publish_schedule_artifact's own handling: a
+    # missing/empty non_fbs_teams table must not stop payload construction. (database.db still
+    # records the error, so the run ends with DB_FAILURE.)
     try:
-        rows = _fetch_schedule_grid_rows(engine, season)
-        teams_meta = _fetch_teams_meta(engine, season)
-        team_ranks = _fetch_team_ranks(engine, season)
-        # Supplementary and non-fatal, matching publish_schedule_artifact's own handling: a
-        # missing/empty non_fbs_teams table must not stop payload construction.
-        try:
-            non_fbs_logos = _fetch_non_fbs_logos(engine, season)
-        except Exception as e:
-            print(f"WARNING: could not read non_fbs_teams for season={season}; FCS opponents "
-                  f"will render as text. Exception: {e}")
-            non_fbs_logos = {}
-    finally:
-        engine.dispose()
+        non_fbs_logos = _fetch_non_fbs_logos(backend, season)
+    except Exception as e:
+        print(f"WARNING: could not read non_fbs_teams for season={season}; FCS opponents "
+              f"will render as text. Exception: {e}")
+        non_fbs_logos = {}
 
     return build_schedule_payload(rows, teams_meta, season, team_ranks, non_fbs_logos)
 
@@ -246,6 +234,11 @@ def _print_summary(payload: dict) -> None:
 
 
 def main() -> None:
+    """Run the script; a database error anywhere ends it with DB_FAILURE and a non-zero exit."""
+    return run_with_db_failure_check(_main)
+
+
+def _main() -> None:
     # Without this, artifacts/schedule.py's logger (named "cfb_lp") has no configured handler
     # when this script is run standalone (only main.py's own setup_logging() configures one),
     # so at the interpreter's default WARNING level, publish_schedule_artifact()'s own
