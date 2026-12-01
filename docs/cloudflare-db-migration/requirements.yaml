@@ -41,6 +41,8 @@ constraints:
     - "Live migration and comparison run in GitHub Actions with repository secrets."
 
 assumptions:
+  - "R2 bucket has no r2.dev URL and no custom domain (user, 2026-12-01), so backups/d1/ in the same bucket is private."
+  - "CF_ACCOUNT_ID, CF_D1_DATABASE_ID, CF_D1_API_TOKEN repo secrets added (user, 2026-12-01)."
   - "D1 Free does not pause idle databases (docs silent; no evidence of pausing)."
   - "get_distinct_weeks() in Postgres has no caller (no reference in either repo) and is dropped."
 
@@ -81,7 +83,6 @@ acceptance_criteria:
   - "After cleanup: no psycopg2, no DB_* secrets referenced, no keep-alive workflow, tests pass, AGENTS.md describes D1."
 
 open_questions:
-  - "Is the R2 artifacts bucket exposed publicly (r2.dev or custom domain)? If yes, backups go to a separate private bucket instead of a prefix."
   - "What should test-week-run --staging do without ratings_test? Proposed: compute and log ratings, write none."
 
 ready_for_planning: true
