@@ -175,9 +175,51 @@ open_questions:
   - "--staging behaviour (proposed: compute, log, write nothing)."
 
 review:
-  status: draft
-  loop_count: 0
-  notes: []
+  status: approved_with_changes
+  loop_count: 1
+  notes:
+    - "Plan review 2026-12-01 accepted in full; the changes below override anything above they contradict."
+
+review_changes:
+  - id: R1
+    rule: "DB_FAILURE marker. The seam records every D1/Postgres error that is not retried or still fails after retries; main.py and every DB script print DB_FAILURE at the end if any occurred; all DB workflows grep it and fail, like INGEST_FAILURE. Quota-exhausted errors get their own class (DatabaseQuotaError)."
+    tasks: [T1, T3, T5]
+  - id: R2
+    rule: "Deterministic row order. Every read used by the model or artifacts gets a stable ORDER BY (games by id, teams by school, ratings by team, schedule_grid by game_id, home_away), identical SQL on both backends. Prove on Postgres via a re-rate of the latest week in the comparison workflow that stored ratings and published JSON are unchanged by it."
+    tasks: [T3, T4]
+  - id: R3
+    rule: "Shadow run is the cutover gate. compare-backends also (a) diffs every read function's DataFrame (columns, dtypes, values) between backends, (b) re-rates the latest week from each backend in memory and compares ratings exactly, (c) runs main.py for the latest week with DB_BACKEND=d1 and all R2 publishing and the deploy hook disabled (new --no-publish flag), then compares D1's ratings rows with Postgres's. All must match before the flip."
+    tasks: [T4]
+  - id: R4
+    rule: "Rollback = reverse copy then flip. migrate_to_d1.py supports --direction d1-to-postgres scoped to one season (games, ratings, non_fbs_teams, teams). Dry-run it once before cutover. Written rollback procedure in the PR body."
+    tasks: [T4]
+  - id: R5
+    rule: "Write budget. Indexes: games(season, week) only; ratings PRIMARY KEY (season, week, team) and no extra ratings index; teams(season) kept. Bulk copy uses D1's import endpoint with a generated SQL file (literal values, no 100-param limit). Dry run prints projected rows written including index entries and refuses to apply above 60,000 in one UTC day. Historical seasons on day 1, current season later if the projection requires. Never run the initial copy and the cutover re-copy on the same UTC day."
+    tasks: [T2, T4]
+  - id: R6
+    rule: "Only idempotent statements are retried. teams load becomes an upsert on (id, season). rerun script: per-week delete+upsert is retried as a whole week, and is idempotent as a unit."
+    tasks: [T1, T3]
+  - id: R7
+    rule: "Re-copy replaces, not merges: per (table, season) delete then insert, followed by checksum verification that fails on mismatch. Manual workflows (backfill, rerun, repair) are frozen from the initial copy until the flip; migrate and compare run in the weekly-rankings concurrency group."
+    tasks: [T4, T9]
+  - id: R8
+    rule: "Conversion rules: use the /raw endpoint (columns + rows) so empty results keep columns; coerce by output column name and declared type (REAL columns always float); serialize numpy/pandas scalars, NaN/NaT/pd.NA -> null; start_date stored exactly as 'YYYY-MM-DD HH:MM:SS' naive UTC with a write-side assertion; logos NULL vs '[]' preserved and logo coverage uses json_array_length in SQL; assert integers < 2**53."
+    tasks: [T1, T3]
+  - id: R9
+    rule: "Postgres backend keeps its SQL and pd.read_sql behaviour; the only intended change is R2's ORDER BY. Tests that patch main.create_engine / _engine (test_ingest_resilience, test_game_result_overrides, test_backfill_games, test_season_schedule_publish) are updated, and database/game_overrides.py is in scope. Timing recommendation raised with the user: do not merge PR 1 or flip between Dec 5 and the end of the Dec 8 run unless the shadow run has passed."
+    tasks: [T3, T6]
+  - id: R10
+    rule: "LocalSQLiteBackend sends params and results through json.dumps/json.loads in the same /raw response shape the D1 backend parses; EXPLAIN QUERY PLAN tests confirm the season filter reaches both arms of schedule_grid."
+    tasks: [T1, T2]
+  - id: R11
+    rule: "Read budget is low (well under 300k rows per weekly run vs 5M/day); the risk is writes. The rows-read counter stays."
+    tasks: [T1]
+  - id: R12
+    rule: "Backup moves into PR 1: scripts/backup_d1.py (REST export -> R2 backups/d1/<date>.sql, keep 26) plus d1-backup.yml (dispatch now; weekly cron added at cutover). Run once right after the initial copy and once after cutover. PR 2 is folded away."
+    tasks: [T4, T5]
+  - id: R13
+    rule: "D1 errors 'no such table', 'no such column', 'has no column named' map to DatabaseSchemaError; before the first write of a run, target columns are checked against PRAGMA table_info. Rerun script docs note that a Time Travel restore reverts every later write too. keepalive.py excluded from T3."
+    tasks: [T1, T3]
 
 checkpoint:
   required_before_execution: true

@@ -1,7 +1,7 @@
 artifact: status
 feature: "cloudflare-db-migration"
 mode: "large-initiative"
-stage: "planning"
+stage: "execution"
 owner_skill: work
 objective: "Plan moving the cfb-rankings database from Supabase Postgres to Cloudflare, retiring the keep-alive job. Planning only until the user approves."
 repository_sync:
@@ -27,7 +27,7 @@ repository_sync:
 branching:
   branch_name: "cloudflare-db-migration"
 summary:
-  current_focus: "plan review (independent reviewer)"
+  current_focus: "execution B1: T1+T2 (seam, D1 client, SQLite schema)"
   last_completed: "discovery done; user decisions: cut over ASAP, HTTP API only, R2 private prefix backups, drop ratings_test; requirements.yaml and plan.yaml drafted"
   current_blocker: ""
 pr: {number: null, url: null, status: "not_opened"}
