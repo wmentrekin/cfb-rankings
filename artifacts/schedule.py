@@ -32,7 +32,8 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import pandas as pd  # type: ignore
 from dotenv import load_dotenv  # type: ignore
-from sqlalchemy import create_engine  # type: ignore
+
+from database import db
 
 from artifacts import schedule_standings
 from artifacts.bowl_names import short_bowl_name
@@ -155,7 +156,7 @@ CFP_PLAYOFF_ROUND = "CFP"
 # ---------------------------------------------------------------------------
 # Date/datetime coercion -- schedule_grid rows arrive here either as plain
 # dicts (synthetic/test input) or as pandas-derived dicts (real DB query via
-# pd.read_sql_query(...).to_dict("records")), where start_date lands as a
+# database.db.read_df(...).to_dict("records")), where start_date lands as a
 # pandas Timestamp, not a plain datetime. utils.get_cfb_week expects a plain
 # `date`, so every call site normalizes through this helper first.
 # ---------------------------------------------------------------------------
@@ -2174,13 +2175,29 @@ def build_schedule_payload(
 # DB fetch + R2 publish (I/O boundary -- everything above this line is a
 # pure function over plain dicts, per the validation_expected split)
 # ---------------------------------------------------------------------------
-def _fetch_schedule_grid_rows(engine, season: int) -> List[Dict[str, Any]]:
-    df = pd.read_sql_query(f"SELECT * FROM schedule_grid WHERE season = {int(season)};", engine)
+# Every fetch below takes a database.db backend (None means db.get_backend()) and orders its
+# rows explicitly, so the rows -- and anything built from them -- come out in the same order on
+# every backend.
+def _backend(backend):
+    return backend if backend is not None else db.get_backend()
+
+
+def _fetch_schedule_grid_rows(backend, season: int) -> List[Dict[str, Any]]:
+    df = _backend(backend).read_df(
+        "SELECT * FROM schedule_grid WHERE season = :season ORDER BY game_id, home_away;",
+        {"season": int(season)},
+    )
     return df.to_dict("records")
 
 
-def _fetch_teams_meta(engine, season: int) -> Dict[str, Dict[str, Any]]:
-    df = pd.read_sql_query(f"SELECT school, conference, division, logos FROM teams WHERE season = {int(season)};", engine)
+def _fetch_teams_meta(backend, season: int) -> Dict[str, Dict[str, Any]]:
+    df = db.sort_rows(
+        _backend(backend).read_df(
+            "SELECT school, conference, division, logos FROM teams WHERE season = :season ORDER BY school;",
+            {"season": int(season)},
+        ),
+        ["school"],
+    )
 
     def _null_to_none(value):
         # teams.division is NULL for every team outside a divisional conference, and
@@ -2203,7 +2220,7 @@ def _fetch_teams_meta(engine, season: int) -> Dict[str, Dict[str, Any]]:
     }
 
 
-def _fetch_non_fbs_logos(engine, season: int) -> Dict[str, Any]:
+def _fetch_non_fbs_logos(backend, season: int) -> Dict[str, Any]:
     """
     Opponent-logo lookup for the non-FBS Division-I teams that appear on FBS schedules.
 
@@ -2219,13 +2236,17 @@ def _fetch_non_fbs_logos(engine, season: int) -> Dict[str, Any]:
         ingested before migration 0004, say), which degrades to the previous text-name
         rendering rather than raising.
     """
-    df = pd.read_sql_query(
-        f"SELECT school, logos FROM non_fbs_teams WHERE season = {int(season)};", engine
+    df = db.sort_rows(
+        _backend(backend).read_df(
+            "SELECT school, logos FROM non_fbs_teams WHERE season = :season ORDER BY school;",
+            {"season": int(season)},
+        ),
+        ["school"],
     )
     return {row["school"]: row["logos"] for row in df.to_dict("records")}
 
 
-def _fetch_team_ranks(engine, season: int) -> Dict[str, int]:
+def _fetch_team_ranks(backend, season: int) -> Dict[str, int]:
     """
     Season-scoped current-rank lookup (T5): the `ratings` table has no rank column of its own
     (team, rating, wins, losses, ties, season, week) -- rank is derived by ordering rating
@@ -2246,17 +2267,21 @@ def _fetch_team_ranks(engine, season: int) -> Dict[str, int]:
         guess. Never raises itself; the pipeline-facing caller wraps this the same as every other
         DB read in this module.
     """
-    latest_week_df = pd.read_sql_query(
-        f"SELECT MAX(week) AS week FROM ratings WHERE season = {int(season)};", engine
+    backend = _backend(backend)
+    latest_week_df = backend.read_df(
+        "SELECT MAX(week) AS week FROM ratings WHERE season = :season;", {"season": int(season)}
     )
     latest_week = latest_week_df["week"].iloc[0]
     if pd.isnull(latest_week):
         return {}
     latest_week = int(latest_week)
 
-    ratings_df = pd.read_sql_query(
-        f"SELECT team, rating FROM ratings WHERE season = {int(season)} AND week = {latest_week};",
-        engine,
+    ratings_df = db.sort_rows(
+        backend.read_df(
+            "SELECT team, rating FROM ratings WHERE season = :season AND week = :week ORDER BY team;",
+            {"season": int(season), "week": latest_week},
+        ),
+        ["team"],
     )
     if ratings_df.empty:
         return {}
@@ -2327,6 +2352,39 @@ def refresh_schedule_index() -> None:
         return
 
 
+def load_schedule_payload(year: int, backend=None) -> Optional[Dict[str, Any]]:
+    """
+    Read-only: fetch schedule_grid, teams, ranks and non-FBS logos for `year` and build the
+    Season Grid payload -- exactly what publish_schedule_artifact uploads. Returns None (with a
+    warning) when the season has no teams or no schedule_grid rows. May raise on a database
+    error in the required reads; publish_schedule_artifact wraps it.
+    """
+    backend = _backend(backend)
+    rows = _fetch_schedule_grid_rows(backend, year)
+    teams_meta = _fetch_teams_meta(backend, year)
+    team_ranks = _fetch_team_ranks(backend, year)
+    # Supplementary and non-fatal: a missing/empty non_fbs_teams table must not stop
+    # the artifact publishing, it just means FCS opponents keep rendering as text. (A database
+    # error here is still recorded by database.db, so the run ends with DB_FAILURE.)
+    try:
+        non_fbs_logos = _fetch_non_fbs_logos(backend, year)
+    except Exception as e:
+        logger.warning(
+            "Could not read non_fbs_teams for season=%s; FCS opponents will render "
+            "as text. Exception: %s", year, e,
+        )
+        non_fbs_logos = {}
+
+    if not teams_meta:
+        logger.warning("No teams found for season=%s; skipping schedule artifact publish", year)
+        return None
+    if not rows:
+        logger.warning("No schedule_grid rows found for season=%s; skipping schedule artifact publish", year)
+        return None
+
+    return build_schedule_payload(rows, teams_meta, year, team_ranks, non_fbs_logos)
+
+
 def publish_schedule_artifact(year: int) -> None:
     """
     Query schedule_grid + teams for `year`, assemble the Season Grid payload, and publish it to
@@ -2344,37 +2402,9 @@ def publish_schedule_artifact(year: int) -> None:
     """
     try:
         load_dotenv()
-        db_url = (
-            f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-            f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-            "?sslmode=require"
-        )
-        engine = create_engine(db_url)
-        try:
-            rows = _fetch_schedule_grid_rows(engine, year)
-            teams_meta = _fetch_teams_meta(engine, year)
-            team_ranks = _fetch_team_ranks(engine, year)
-            # Supplementary and non-fatal: a missing/empty non_fbs_teams table must not stop
-            # the artifact publishing, it just means FCS opponents keep rendering as text.
-            try:
-                non_fbs_logos = _fetch_non_fbs_logos(engine, year)
-            except Exception as e:
-                logger.warning(
-                    "Could not read non_fbs_teams for season=%s; FCS opponents will render "
-                    "as text. Exception: %s", year, e,
-                )
-                non_fbs_logos = {}
-        finally:
-            engine.dispose()
-
-        if not teams_meta:
-            logger.warning("No teams found for season=%s; skipping schedule artifact publish", year)
+        payload = load_schedule_payload(year)
+        if payload is None:
             return
-        if not rows:
-            logger.warning("No schedule_grid rows found for season=%s; skipping schedule artifact publish", year)
-            return
-
-        payload = build_schedule_payload(rows, teams_meta, year, team_ranks, non_fbs_logos)
 
         client = get_r2_client()
         if client is None:

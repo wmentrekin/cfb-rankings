@@ -1,0 +1,132 @@
+name: Manual - Migrate to D1
+
+# Copies the pipeline tables between Supabase Postgres and Cloudflare D1 and proves the copy.
+# See scripts/migrate_to_d1.py for exactly what each mode does.
+#
+#   probe    D1 only: measures REST behaviour in a scratch table (_migration_probe, dropped
+#            again) and prints a PROBE RESULT block. Touches no real table.
+#   dry_run  Row counts per table and season and the projected D1 rows written. Writes nothing.
+#   apply    Applies database/schema/d1.sql, replaces each (table, season) in the target, then
+#            verifies. Refused above 60,000 projected D1 rows written unless allow_over_budget.
+#   verify   Row counts and content hashes per table and season, both sides.
+#
+# direction d1-to-postgres is the rollback copy (needs seasons). Both backends are built
+# explicitly by the script; DB_BACKEND is not used here.
+#
+# Write budget: the D1 Free plan allows 100,000 rows written per UTC day. Never run the initial
+# copy and the cutover re-copy on the same UTC day.
+#
+# The job fails when the script exits non-zero or its log contains DB_FAILURE,
+# MIGRATION_MISMATCH or COMPARE_RESULT: FAIL.
+#
+# Concurrency: shares the weekly-rankings group so it never overlaps a weekly run. Note that
+# weekly-update.yml's own cancel-in-progress setting decides whether a weekly run arriving
+# while this one is running cancels it: start this outside the weekly run window.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'probe | dry_run | apply | verify'
+        type: choice
+        required: true
+        default: dry_run
+        options:
+          - probe
+          - dry_run
+          - apply
+          - verify
+      seasons:
+        description: 'Comma-separated seasons, e.g. 2025,2026 (blank = every season; required for d1-to-postgres)'
+        required: false
+        default: ''
+      direction:
+        description: 'Copy direction'
+        type: choice
+        required: true
+        default: postgres-to-d1
+        options:
+          - postgres-to-d1
+          - d1-to-postgres
+      allow_over_budget:
+        description: 'Apply even above 60,000 projected D1 rows written'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: weekly-rankings
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra pipeline
+
+      - name: Run migrate_to_d1.py
+        shell: bash
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          MODE: ${{ github.event.inputs.mode }}
+          SEASONS: ${{ github.event.inputs.seasons }}
+          DIRECTION: ${{ github.event.inputs.direction }}
+          ALLOW_OVER_BUDGET: ${{ github.event.inputs.allow_over_budget }}
+        run: |
+          ARGS="--direction $DIRECTION"
+          case "$MODE" in
+            probe) ARGS="--probe" ;;
+            dry_run) ;;
+            apply) ARGS="$ARGS --apply" ;;
+            verify) ARGS="$ARGS --verify" ;;
+            *) echo "::error::unknown mode '$MODE'"; exit 1 ;;
+          esac
+          if [ "$MODE" != "probe" ] && [ -n "$SEASONS" ]; then ARGS="$ARGS --seasons $SEASONS"; fi
+          if [ "$MODE" = "apply" ] && [ "$ALLOW_OVER_BUDGET" = "true" ]; then ARGS="$ARGS --allow-over-budget"; fi
+          echo "Running: migrate_to_d1.py $ARGS"
+          set +e
+          uv run python scripts/migrate_to_d1.py $ARGS 2>&1 | tee migrate.log
+          status=${PIPESTATUS[0]}
+          set -e
+          failed=0
+          if grep -q "DB_FAILURE" migrate.log; then
+            echo "::error::Database error(s) during the migration:"; grep "DB_FAILURE" migrate.log; failed=1
+          fi
+          if grep -q "MIGRATION_MISMATCH" migrate.log; then
+            echo "::error::Source and target differ after the copy:"; grep "MIGRATION_MISMATCH" migrate.log; failed=1
+          fi
+          if grep -q "COMPARE_RESULT: FAIL" migrate.log; then
+            echo "::error::A comparison failed."; failed=1
+          fi
+          if [ "$status" -ne 0 ]; then
+            echo "::error::migrate_to_d1.py exited with status $status."; failed=1
+          fi
+          exit $failed
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: migrate-to-d1-log
+          path: migrate.log
+          if-no-files-found: ignore

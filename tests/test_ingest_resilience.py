@@ -249,9 +249,28 @@ def test_an_empty_week_after_a_successful_ingest_stops_the_run(tmp_path, monkeyp
 
 
 def test_regular_week_has_games_never_blocks_on_its_own_failure():
-    """If the check cannot run (no DB), it must say True and let the next step fail with its own error."""
-    with mock.patch.object(main, "create_engine", side_effect=RuntimeError("no database")):
+    """If the check cannot run (no DB), it must say True and let the next step fail with its own error.
+    The error is still recorded, so the run ends with DB_FAILURE (plan R1)."""
+    from database import db
+
+    with mock.patch.object(db.get_backend().client, "query",
+                           side_effect=db.DatabaseTransientError("no database")):
         assert main.regular_week_has_games(2026, 8) is True
+    assert [str(e) for e in db.failures()] == ["no database"]
+
+
+def test_regular_week_has_games_counts_only_that_weeks_regular_games():
+    from database import db
+
+    db.get_backend().connection.executemany(
+        "INSERT INTO games (id, season, week, season_type) VALUES (?, ?, ?, ?)",
+        [(1, 2026, 8, "regular"), (2, 2026, 9, "regular"), (3, 2026, 8, "postseason"), (4, 2025, 8, "regular")],
+    )
+    assert main.regular_week_has_games(2026, 8) is True
+    assert main.regular_week_has_games(2026, 10) is False
+    db.get_backend().connection.execute("DELETE FROM games WHERE id = 1")
+    assert main.regular_week_has_games(2026, 8) is False  # postseason and other seasons do not count
+    assert db.failures() == []
 
 
 def test_healthy_ingest_emits_no_failure_token_and_reaches_the_model(tmp_path, monkeypatch):
@@ -274,7 +293,7 @@ def test_healthy_run_calls_the_upcoming_ingest_once_with_year_and_target_week(tm
 
 @pytest.mark.parametrize("exc", [
     _http_504(),
-    main.ProgrammingError("SELECT 1", {}, Exception("column missing")),
+    main.DatabaseSchemaError("table games has no column named notes"),
 ])
 def test_upcoming_ingest_failure_never_gates_the_run(tmp_path, monkeypatch, exc):
     """AC4: a failed look-ahead (fetch error, or a schema error) warns and the run goes on."""

@@ -4,6 +4,7 @@ Fake R2 client in the style of tests/test_season_schedule_publish.py; every DB-t
 collaborator is mocked. Also pins the success marker shared by the publisher's log line and the
 workflow's grep, as tests/test_ingest_resilience.py does for INGEST_FAILURE.
 """
+import argparse
 import importlib.util
 import json
 import logging
@@ -235,9 +236,16 @@ def test_workflow_marker_matches_publisher_log_line():
 
 
 def test_main_hook_follows_schedule_publish_and_respects_staging():
+    import main
+
     src = (REPO / "main.py").read_text()
     schedule_at = src.index("publish_schedule_artifact(args.year)")
     playoffs_at = src.index("publish_playoffs_artifact(args.year)")
     assert schedule_at < playoffs_at
     block = src[src.index("# PUBLISH PLAYOFFS ARTIFACT"):]
-    assert "if not args.staging:" in block and "try:" in block and "except Exception" in block
+    assert "if publish_artifacts:" in block and "try:" in block and "except Exception" in block
+    # publish_artifacts is off for --staging (and --no-publish).
+    assert "publish_artifacts = _publishing(args)" in src
+    assert main._publishing(argparse.Namespace(staging=True, no_publish=False)) is False
+    assert main._publishing(argparse.Namespace(staging=False, no_publish=True)) is False
+    assert main._publishing(argparse.Namespace(staging=False, no_publish=False)) is True

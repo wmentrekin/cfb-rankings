@@ -7,12 +7,12 @@ from typing import Optional
 
 import boto3  # type: ignore
 from dotenv import load_dotenv  # type: ignore
-from sqlalchemy import create_engine  # type: ignore
 
-from artifacts.rankings import (
+from artifacts.rankings import (  # noqa: F401 -- re-exported names other modules import from here
     build_payload,
     compute_rank_and_delta,
     get_ratings_with_conference,
+    load_rankings_payload,
     previous_week_with_data,
 )
 
@@ -159,7 +159,7 @@ def refresh_index() -> None:
 
 def publish_rankings_artifact(year, week) -> None:
     """
-    Read ratings back out of Postgres, compute rank/delta, and publish the rankings artifact
+    Read ratings back out of the database (database.db), compute rank/delta, and publish the rankings artifact
     for this season/week to R2 under both a historical and a latest key.
     Args:
         year (int): Season year.
@@ -173,21 +173,7 @@ def publish_rankings_artifact(year, week) -> None:
     """
     try:
         load_dotenv()
-        db_url = (
-            f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-            f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-            "?sslmode=require"
-        )
-        engine = create_engine(db_url)
-        try:
-            current_df = get_ratings_with_conference(engine, year, week)
-            prev_week: Optional[int] = previous_week_with_data(engine, year, week)
-            previous_df = get_ratings_with_conference(engine, year, prev_week) if prev_week is not None else None
-        finally:
-            engine.dispose()
-
-        ranked_df = compute_rank_and_delta(current_df, previous_df)
-        payload = build_payload(year, week, ranked_df)
+        payload = load_rankings_payload(year, week)
 
         client = get_r2_client()
         if client is None:

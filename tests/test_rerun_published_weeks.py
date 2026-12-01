@@ -1,4 +1,7 @@
-"""scripts/rerun_published_weeks.py: the parts that can run without a database or R2."""
+"""scripts/rerun_published_weeks.py: the parts that can run without a live database or R2.
+
+Database reads and the per-week rewrite run against an in-process db.LocalSQLiteBackend (the
+real D1 schema) installed with db.set_backend and removed again after each test."""
 import importlib.util
 import io
 import json
@@ -7,6 +10,7 @@ from pathlib import Path
 import pandas as pd  # type: ignore
 import pytest  # type: ignore
 
+from database import db
 import model.model as weekly_model
 import model.prior_model as prior_model
 import model.process_data as process_data
@@ -126,7 +130,7 @@ def _wire(monkeypatch, order, newest=(2026, 12)):
     monkeypatch.setattr(rerun, "verify_latest", lambda c, b, s, w: order.append(("latest", s, w)))
     monkeypatch.setattr(rerun, "publish_schedule_artifact", lambda s: order.append(("grid", s)))
     monkeypatch.setattr(rerun, "publish_playoffs_artifact", lambda s: order.append(("playoffs", s)))
-    monkeypatch.setattr(rerun, "newest_week", lambda engine: newest)
+    monkeypatch.setattr(rerun, "newest_week", lambda: newest)
 
 
 def test_publish_stops_before_uploading_when_r2_is_not_configured(monkeypatch):
@@ -134,7 +138,7 @@ def test_publish_stops_before_uploading_when_r2_is_not_configured(monkeypatch):
     monkeypatch.setattr(rerun, "get_r2_client", lambda: None)
     monkeypatch.setattr(rerun, "publish_rankings_artifact", lambda s, w: published.append((s, w)))
     with pytest.raises(SystemExit):
-        rerun.publish_all(None, {(2026, 3): _df()}, STARTED)
+        rerun.publish_all({(2026, 3): _df()}, STARTED)
     assert published == []
 
 
@@ -143,7 +147,7 @@ def test_publish_ends_on_the_newest_week_in_the_database(monkeypatch):
     "latest" key. The last publish must be the newest week in the database, then checked."""
     order = []
     _wire(monkeypatch, order)
-    rerun.publish_all(None, {(2025, 15): _df(), (2025, 14): _df()}, STARTED)
+    rerun.publish_all({(2025, 15): _df(), (2025, 14): _df()}, STARTED)
     assert order == [
         ("rankings", 2025, 14), ("rankings", 2025, 15), ("grid", 2025), ("playoffs", 2025),
         ("rankings", 2026, 12), ("latest", 2026, 12),
@@ -160,14 +164,14 @@ def test_publish_repoints_latest_even_when_a_week_fails_its_check(monkeypatch):
 
     monkeypatch.setattr(rerun, "verify_rankings", failing)
     with pytest.raises(SystemExit):
-        rerun.publish_all(None, {(2026, 1): _df(), (2026, 2): _df(), (2026, 3): _df()}, STARTED)
+        rerun.publish_all({(2026, 1): _df(), (2026, 2): _df(), (2026, 3): _df()}, STARTED)
     assert order == [("rankings", 2026, 1), ("rankings", 2026, 2), ("rankings", 2026, 12), ("latest", 2026, 12)]
 
 
 def test_playoffs_are_republished_only_for_seasons_that_have_playoff_rules(monkeypatch):
     order = []
     _wire(monkeypatch, order, newest=(2024, 15))
-    rerun.publish_all(None, {(2024, 15): _df()}, STARTED)
+    rerun.publish_all({(2024, 15): _df()}, STARTED)
     assert ("playoffs", 2024) not in order and ("grid", 2024) in order
 
 
@@ -183,3 +187,123 @@ def test_drift_report_names_added_dropped_and_changed_teams(capsys):
     assert "['Newcomer']" in out and "['Departed']" in out and "['Bravo']" in out
     rerun.print_drift({(2026, 3): solved[(2026, 3)].iloc[:1]}, {(2026, 3): {"Alpha": (3, 0)}})
     assert "none: every week" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Database reads and the per-week rewrite, on the real schema in SQLite
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def local_db():
+    backend = db.LocalSQLiteBackend()
+    db.set_backend(backend)
+    yield backend
+    db.set_backend(None)
+    backend.close()
+
+
+def _store(backend, rows):
+    backend.connection.executemany(
+        "INSERT INTO ratings (team, rating, wins, losses, ties, season, week) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+
+
+def _ratings(backend):
+    return backend.connection.execute(
+        "SELECT season, week, team, rating, wins, losses, ties FROM ratings ORDER BY season, week, team"
+    ).fetchall()
+
+
+def test_reads_list_weeks_newest_and_stored_records(local_db):
+    _store(local_db, [
+        ("Alpha", 9.0, 2, 0, 0, 2026, 2), ("Bravo", 1.0, 0, 2, 0, 2026, 2),
+        ("Alpha", 5.0, 1, 0, 0, 2026, 1), ("Zulu", 3.0, 1, 0, 0, 2025, 15),
+        ("Alpha", 0.5, 0, 0, 0, 2026, 0),
+    ])
+    assert rerun.published_weeks() == [(2025, 15), (2026, 1), (2026, 2)]  # week 0 never published
+    assert rerun.published_weeks(2026) == [(2026, 1), (2026, 2)]
+    assert rerun.newest_week() == (2026, 2)
+    stored = rerun.stored_rows()
+    assert stored[(2026, 2)] == {"Alpha": (2, 0), "Bravo": (0, 2)}
+    assert stored[(2025, 15)] == {"Zulu": (1, 0)}
+
+
+def test_newest_week_is_none_on_an_empty_table(local_db):
+    assert rerun.newest_week() is None
+    assert rerun.published_weeks() == []
+
+
+def test_write_all_replaces_each_week_drops_stale_teams_and_is_idempotent(local_db, capsys):
+    _store(local_db, [
+        ("Alpha", 30.0, 2, 0, 0, 2026, 2), ("Departed", 7.0, 0, 2, 0, 2026, 2),
+        ("Alpha", 20.0, 1, 0, 0, 2026, 1),
+        ("Other", 4.0, 1, 1, 0, 2026, 3),  # a week this run did not re-solve: untouched
+    ])
+    week2 = pd.DataFrame([
+        {"team": "Alpha", "rating": 12.5, "wins": 2, "losses": 0, "ties": 0, "season": 2026, "week": 2},
+        {"team": "Bravo", "rating": 0.01, "wins": 0, "losses": 2, "ties": 0, "season": 2026, "week": 2},
+    ])
+    week1 = pd.DataFrame([
+        {"team": "Alpha", "rating": 6.25, "wins": 1, "losses": 0, "ties": 0, "season": 2026, "week": 1},
+    ])
+    solved = {(2026, 2): week2, (2026, 1): week1}
+    expected = [
+        (2026, 1, "Alpha", 6.25, 1, 0, 0),
+        (2026, 2, "Alpha", 12.5, 2, 0, 0), (2026, 2, "Bravo", 0.01, 0, 2, 0),
+        (2026, 3, "Other", 4.0, 1, 1, 0),
+    ]
+    rerun.write_all(solved)
+    assert _ratings(local_db) == expected
+    assert "Rewrote 3 rating rows across 2 weeks." in capsys.readouterr().out
+    rerun.write_all(solved)  # a second run (after a failure, say) leaves the same rows
+    assert _ratings(local_db) == expected
+
+
+def test_undo_point_is_printed_on_d1_only(local_db, capsys):
+    stamp = rerun.datetime(2026, 12, 6, 15, 4, 5, 123456, tzinfo=rerun.timezone.utc)
+    assert rerun.print_undo_point(stamp) == ""  # local/Postgres: nothing to print
+    assert capsys.readouterr().out == ""
+
+    class _D1Named:
+        name = "d1"
+
+    db.set_backend(_D1Named())
+    assert rerun.print_undo_point(stamp) == "2026-12-06T15:04:05Z"
+    out = capsys.readouterr().out
+    assert "D1 Time Travel restore to 2026-12-06T15:04:05Z" in out
+    assert "wrangler d1 time-travel restore cfb-rankings --timestamp=2026-12-06T15:04:05Z" in out
+    assert "reverts every write made after that moment" in out
+
+
+def test_apply_prints_the_undo_point_before_the_first_write(monkeypatch):
+    order = []
+    monkeypatch.setattr(rerun.sys, "argv", ["rerun_published_weeks.py", "--apply"])
+    monkeypatch.setattr(rerun, "published_weeks", lambda season=None: [(2026, 1)])
+    monkeypatch.setattr(rerun, "solve_all", lambda weeks: {(2026, 1): _df()})
+    monkeypatch.setattr(rerun, "print_summary", lambda solved: None)
+    monkeypatch.setattr(rerun, "stored_rows", lambda: {})
+    monkeypatch.setattr(rerun, "print_drift", lambda solved, stored: None)
+    monkeypatch.setattr(rerun, "print_undo_point", lambda: order.append("undo point"))
+    monkeypatch.setattr(rerun, "write_all", lambda solved: order.append("write"))
+    monkeypatch.setattr(rerun, "publish_all", lambda solved, started: order.append("publish"))
+    rerun.main()
+    assert order == ["undo point", "write", "publish"]
+
+
+def test_a_database_error_ends_the_run_with_db_failure(monkeypatch, capsys):
+    """The read raises (so the script exits non-zero with a traceback), and the DB_FAILURE line
+    is printed on the way out for the workflow to grep."""
+    broken = db.LocalSQLiteBackend()
+    broken.connection.execute("DROP TABLE ratings")
+    db.set_backend(broken)
+    try:
+        monkeypatch.setattr(rerun.sys, "argv", ["rerun_published_weeks.py"])
+        with pytest.raises(db.DatabaseSchemaError):
+            rerun.main()
+        out = capsys.readouterr().out
+        assert any(line.startswith("DB_FAILURE: ") for line in out.splitlines()), out
+        assert "no such table: ratings" in out
+    finally:
+        db.set_backend(None)
+        db.clear_failures()
+        broken.close()

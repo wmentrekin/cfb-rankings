@@ -30,14 +30,13 @@ A week passed explicitly (--week, the workflow's `week` input) always means "ran
 week: this module only steers runs that choose their own week.
 """
 
-import os
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Iterable, Optional, Set, Tuple
 
 import pandas as pd  # type: ignore
-from dotenv import load_dotenv  # type: ignore
-from sqlalchemy import create_engine  # type: ignore
+
+from database import db
 
 MODE_RANKINGS = "rankings"
 MODE_POSTSEASON = "postseason"
@@ -173,20 +172,15 @@ class SeasonState:
 def read_season_state(year: int) -> SeasonState:
     """What the database knows about `year`. SELECTs only. Raises on any database problem: the
     caller decides what a failed check means, because the answer differs in and out of season."""
-    load_dotenv()
-    engine = create_engine(
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
+    games = db.read_df(
+        "SELECT week, home_team, away_team, season_type, start_date, winner FROM games "
+        "WHERE season = :season ORDER BY id;",
+        {"season": int(year)},
     )
-    try:
-        games = pd.read_sql_query(
-            f"SELECT week, home_team, away_team, season_type, start_date, winner FROM games WHERE season = {int(year)};",
-            engine,
-        )
-        rated = pd.read_sql_query(f"SELECT DISTINCT week FROM ratings WHERE season = {int(year)};", engine)
-    finally:
-        engine.dispose()
+    rated = db.read_df(
+        "SELECT DISTINCT week FROM ratings WHERE season = :season ORDER BY week;",
+        {"season": int(year)},
+    )
     regular = games[games["season_type"] == "regular"]
     return SeasonState(
         final_week=final_rankings_week(zip(regular["week"], regular["home_team"], regular["away_team"])),

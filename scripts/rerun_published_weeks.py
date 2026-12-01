@@ -22,12 +22,13 @@ solved teams and records differ from the stored rows, and writes NOTHING.
 
 --apply, in this order, stopping at the first failure:
   1. Solves every week, in memory. Nothing is written until all of them have solved.
-  2. Copies the current `ratings` table to `ratings_pre_2026_retune`, once. If that table
-     already exists it is left alone, so a second run cannot overwrite the original numbers
-     with already-rewritten ones.
-  3. In ONE transaction (all weeks or none): upserts every week's ratings into `ratings`, and
-     deletes any stored row for a re-solved week whose team the model no longer rates, so no
-     old-model row is left ranked beside new ones.
+  2. On the D1 backend, prints the UTC time just before the first write: the undo point (see
+     UNDO).
+  3. Rewrites each week's ratings as one unit, oldest week first: the week's stored rows are
+     deleted and the re-solved rows inserted (database.db.replace_rows), so no old-model row --
+     including one for a team the model no longer rates -- is left ranked beside new ones. A
+     week is safe to rewrite again, so a run that fails part-way is fixed by running it again;
+     until then the weeks before the failure are on the new model and the rest on the old.
   4. Republishes the rankings file for every re-solved week. Each is read back from R2 and
      every team and rating is checked against what was solved. (Week-over-week movement is
      read from the database, which is fully rewritten by then.)
@@ -45,17 +46,19 @@ It does not ask the site to rebuild; the workflow that runs it does.
 
 UNDO
 ----
-    BEGIN;
-    DELETE FROM ratings r USING ratings_pre_2026_retune b
-     WHERE r.season = b.season AND r.week = b.week;
-    INSERT INTO ratings SELECT * FROM ratings_pre_2026_retune;
-    COMMIT;
-That restores only the weeks the backup holds and leaves any week published since alone. The
-R2 files then need republishing from a checkout of the old model.
+The script no longer copies `ratings` to a backup table first (that was Postgres-only SQL).
+  D1 (DB_BACKEND=d1): restore the database with D1 Time Travel to the UTC timestamp --apply
+     prints just before its first write, e.g.
+         wrangler d1 time-travel restore cfb-rankings --timestamp=<that timestamp>
+     A Time Travel restore rewinds the WHOLE database, not just `ratings`: every write made
+     after that moment -- including any weekly run that landed in between -- is reverted too,
+     and has to be redone (re-run those weeks) after the restore.
+  Postgres (until the D1 cutover): restore the `ratings` rows from the latest database backup.
+Either way the R2 files then need republishing from a checkout of the old model.
 
 CREDENTIALS REQUIRED
 --------------------
-  default:   DB_HOST / DB_PORT / DB_USER / DB_PASSWORD / DB_NAME (SELECTs only).
+  default:   the database settings for DB_BACKEND (DB_* for Postgres, CF_* for D1); reads only.
   --apply:   the same, plus R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY /
              R2_BUCKET_NAME.
 
@@ -76,32 +79,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from dotenv import load_dotenv  # type: ignore  # noqa: E402
-from sqlalchemy import MetaData, Table, create_engine, inspect, text  # type: ignore  # noqa: E402
-from sqlalchemy.dialects.postgresql import insert  # type: ignore  # noqa: E402
-
 import model.model as weekly_model  # noqa: E402
 from artifacts.playoffs import SEASON_RULES, publish_playoffs_artifact  # noqa: E402
 from artifacts.r2 import get_r2_client, publish_rankings_artifact  # noqa: E402
 from artifacts.schedule import publish_schedule_artifact  # noqa: E402
+from database import db  # noqa: E402
+from database.db_failures import run_with_db_failure_check  # noqa: E402
 from database.model_to_db import ratings_to_df  # noqa: E402
 
-BACKUP_TABLE = "ratings_pre_2026_retune"
-KEY_COLUMNS = ["team", "season", "week"]
+D1_DATABASE_NAME = "cfb-rankings"
 
 
 def _fail(message: str) -> None:
     print(f"FAIL: {message}", file=sys.stderr)
     sys.exit(1)
-
-
-def _engine():
-    load_dotenv()
-    return create_engine(
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
 
 
 @contextlib.contextmanager
@@ -120,28 +111,25 @@ def _quiet():
         os.close(devnull)
 
 
-def published_weeks(engine, season=None) -> list:
+def published_weeks(season=None) -> list:
     """Every (season, week) that has rows in `ratings`, oldest first."""
-    with engine.connect() as conn:
-        rows = conn.execute(text("SELECT DISTINCT season, week FROM ratings ORDER BY season, week")).fetchall()
-    weeks = [(int(s), int(w)) for s, w in rows]
+    df = db.read_df("SELECT DISTINCT season, week FROM ratings ORDER BY season, week")
+    weeks = [(int(s), int(w)) for s, w in zip(df["season"], df["week"])]
     # Week 0 is never published; get_ratings would read it as "the whole season".
     return [sw for sw in weeks if sw[1] >= 1 and (season is None or sw[0] == season)]
 
 
-def newest_week(engine):
+def newest_week():
     """The newest (season, week) in `ratings` right now -- what the "latest" keys must show."""
-    with engine.connect() as conn:
-        row = conn.execute(text("SELECT season, week FROM ratings ORDER BY season DESC, week DESC LIMIT 1")).fetchone()
-    return (int(row[0]), int(row[1])) if row else None
+    df = db.read_df("SELECT season, week FROM ratings ORDER BY season DESC, week DESC LIMIT 1")
+    return (int(df["season"].iloc[0]), int(df["week"].iloc[0])) if len(df) else None
 
 
-def stored_rows(engine) -> dict:
+def stored_rows() -> dict:
     """{(season, week): {team: (wins, losses)}} as stored today."""
-    with engine.connect() as conn:
-        rows = conn.execute(text("SELECT season, week, team, wins, losses FROM ratings")).fetchall()
+    df = db.read_df("SELECT season, week, team, wins, losses FROM ratings ORDER BY season, week, team")
     stored = {}
-    for season, week, team, wins, losses in rows:
+    for season, week, team, wins, losses in df[["season", "week", "team", "wins", "losses"]].itertuples(index=False):
         stored.setdefault((int(season), int(week)), {})[team] = (int(wins), int(losses))
     return stored
 
@@ -195,39 +183,38 @@ def solve_all(weeks: list) -> dict:
     return solved
 
 
-def backup_ratings(engine) -> None:
-    if inspect(engine).has_table(BACKUP_TABLE):
-        print(f"Backup table {BACKUP_TABLE} already exists; leaving it as it is.")
-        return
-    with engine.begin() as conn:
-        conn.execute(text(f"CREATE TABLE {BACKUP_TABLE} AS TABLE ratings"))
-        count = conn.execute(text(f"SELECT count(*) FROM {BACKUP_TABLE}")).scalar()
-    print(f"Copied {count} rows from ratings to {BACKUP_TABLE}.")
+def print_undo_point(now: datetime = None) -> str:
+    """On D1, print the moment to restore to if this run must be undone; return it (or "").
+
+    Taken immediately before the first write, so a Time Travel restore to it puts back every
+    week exactly as it was. Postgres has no equivalent here (see UNDO in the module docstring).
+    """
+    if db.get_backend().name != "d1":
+        return ""
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    text = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(
+        "\nUNDO POINT (D1): this run's undo is a D1 Time Travel restore to "
+        f"{text} (UTC), taken just before its first write:\n"
+        f"    wrangler d1 time-travel restore {D1_DATABASE_NAME} --timestamp={text}\n"
+        "A restore rewinds the WHOLE database, so it also reverts every write made after that "
+        "moment, including any weekly run in between; redo those afterwards.",
+        flush=True,
+    )
+    return text
 
 
-def write_all(engine, solved: dict) -> None:
-    """One transaction for every week: either all of history is on the new model or none is."""
-    table = Table("ratings", MetaData(), autoload_with=engine)
-    total = deleted = 0
-    with engine.begin() as conn:
-        for key in sorted(solved):
-            df = solved[key]
-            # A stored team this solve no longer rates would stay on the old model and be
-            # ranked beside the new rows. Remove it in the same transaction.
-            result = conn.execute(
-                table.delete().where(table.c.season == key[0], table.c.week == key[1],
-                                     table.c.team.notin_(list(df["team"])))
-            )
-            deleted += result.rowcount or 0
-            for _, row in df.iterrows():
-                stmt = insert(table).values(**row.to_dict())
-                stmt = stmt.on_conflict_do_update(
-                    index_elements=KEY_COLUMNS,
-                    set_={c: getattr(stmt.excluded, c) for c in df.columns if c not in KEY_COLUMNS},
-                )
-                conn.execute(stmt)
-                total += 1
-    print(f"Upserted {total} rating rows across {len(solved)} weeks; deleted {deleted} stale rows.")
+def write_all(solved: dict) -> None:
+    """Rewrite each week as one unit, oldest first: delete the week's stored rows and insert the
+    re-solved ones (database.db.replace_rows). A team the model no longer rates loses its old
+    row with the rest of the week, so no old-model row is left ranked beside new ones. Each
+    week's rewrite is idempotent as a unit, so re-running after a failure is safe."""
+    total = 0
+    for (season, week) in sorted(solved):
+        total += db.replace_rows(
+            "ratings", "season = ? AND week = ?", [int(season), int(week)], solved[(season, week)],
+        )
+    print(f"Rewrote {total} rating rows across {len(solved)} weeks.")
 
 
 def _read_json(client, bucket, key) -> dict:
@@ -277,7 +264,7 @@ def verify_latest(client, bucket, season, week) -> None:
         print(f"VERIFIED: {key} is season {season} week {week}.")
 
 
-def publish_all(engine, solved: dict, started: datetime) -> None:
+def publish_all(solved: dict, started: datetime) -> None:
     client = get_r2_client()
     bucket = os.getenv("R2_BUCKET_NAME")
     if client is None or not bucket:
@@ -296,7 +283,7 @@ def publish_all(engine, solved: dict, started: datetime) -> None:
             print(f"Republished the Season Grid and Playoffs files for season={season}.")
     finally:
         # Runs on success, on a failed check above (sys.exit raises), and on any other error.
-        newest = newest_week(engine)
+        newest = newest_week()
         if newest is not None:
             publish_rankings_artifact(*newest)
             verify_latest(client, bucket, *newest)
@@ -313,6 +300,11 @@ def print_summary(solved: dict) -> None:
 
 
 def main() -> None:
+    """Run the rerun; a database error anywhere ends it with DB_FAILURE and a non-zero exit."""
+    return run_with_db_failure_check(_main)
+
+
+def _main() -> None:
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--season", type=int, default=None, help="Only this season. Default: every published season.")
@@ -321,23 +313,19 @@ def main() -> None:
     args = parser.parse_args()
 
     started = datetime.now(timezone.utc)
-    engine = _engine()
-    try:
-        weeks = published_weeks(engine, args.season)
-        if not weeks:
-            _fail("no published weeks found in ratings.")
-        solved = solve_all(weeks)
-        print_summary(solved)
-        print_drift(solved, stored_rows(engine))
-        if not args.apply:
-            print("\nDRY RUN -- every week solved; nothing was written to the database or to R2. "
-                  "Pass --apply to rewrite and republish.")
-            return
-        backup_ratings(engine)
-        write_all(engine, solved)
-        publish_all(engine, solved, started)
-    finally:
-        engine.dispose()
+    weeks = published_weeks(args.season)
+    if not weeks:
+        _fail("no published weeks found in ratings.")
+    solved = solve_all(weeks)
+    print_summary(solved)
+    print_drift(solved, stored_rows())
+    if not args.apply:
+        print("\nDRY RUN -- every week solved; nothing was written to the database or to R2. "
+              "Pass --apply to rewrite and republish.")
+        return
+    print_undo_point()
+    write_all(solved)
+    publish_all(solved, started)
     print(f"\nDONE: {len(solved)} weeks rewritten and republished.")
 
 

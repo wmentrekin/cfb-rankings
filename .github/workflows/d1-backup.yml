@@ -1,0 +1,67 @@
+name: Manual - D1 Backup
+
+# Exports the Cloudflare D1 database and stores it privately in R2 at backups/d1/<YYYY-MM-DD>.sql,
+# keeping the newest 26 (scripts/backup_d1.py). Dispatch only for now: run it once right after
+# the initial copy and once after cutover; the weekly cron is added at cutover.
+#
+# A D1 export blocks every other query to the database while it runs, so this shares the
+# weekly-rankings concurrency group and must not be started while a pipeline run is in progress.
+#
+# The job fails when the script exits non-zero or its log contains DB_FAILURE,
+# MIGRATION_MISMATCH or COMPARE_RESULT: FAIL.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: weekly-rankings
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra pipeline
+
+      - name: Export D1 to R2
+        shell: bash
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          set +e
+          uv run python scripts/backup_d1.py 2>&1 | tee backup.log
+          status=${PIPESTATUS[0]}
+          set -e
+          failed=0
+          if grep -q "DB_FAILURE" backup.log; then echo "::error::The D1 export failed:"; grep "DB_FAILURE" backup.log; failed=1; fi
+          if grep -q "MIGRATION_MISMATCH" backup.log; then failed=1; fi
+          if grep -q "COMPARE_RESULT: FAIL" backup.log; then failed=1; fi
+          if [ "$status" -ne 0 ]; then echo "::error::backup_d1.py exited with status $status."; failed=1; fi
+          exit $failed
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: d1-backup-log
+          path: backup.log
+          if-no-files-found: ignore

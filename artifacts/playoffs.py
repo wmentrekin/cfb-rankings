@@ -34,7 +34,8 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import pandas as pd  # type: ignore
 from dotenv import load_dotenv  # type: ignore
-from sqlalchemy import create_engine  # type: ignore
+
+from database import db
 
 from artifacts import schedule_standings
 from artifacts.bowl_names import _ROOT_NAMES_BY_LENGTH_DESC
@@ -787,37 +788,28 @@ def build_playoffs_payload(
 # ---------------------------------------------------------------------------
 # DB fetch + R2 publish (I/O boundary)
 # ---------------------------------------------------------------------------
-def _fetch_ratings_week(engine, season: int) -> Optional[int]:
+def _fetch_ratings_week(backend, season: int) -> Optional[int]:
     """Latest ratings week for `season` -- the week _fetch_team_ranks ranks from. Its own tiny
     query because that helper returns ranks only."""
-    df = pd.read_sql_query(f"SELECT MAX(week) AS week FROM ratings WHERE season = {int(season)};", engine)
+    df = backend.read_df("SELECT MAX(week) AS week FROM ratings WHERE season = :season;", {"season": int(season)})
     week = df["week"].iloc[0]
     return None if pd.isnull(week) else int(week)
 
 
-def _engine():
-    load_dotenv()
-    return create_engine(
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-
-
-def load_playoffs_payload(season: int) -> Optional[Dict[str, Any]]:
+def load_playoffs_payload(season: int, backend=None) -> Optional[Dict[str, Any]]:
     """Read-only: fetch the inputs and build the payload (the exact one the publisher uploads and
     the script writes). None for an unsupported season or when nothing can be built. May raise
-    on DB errors; publish_playoffs_artifact wraps it."""
+    on DB errors; publish_playoffs_artifact wraps it. `backend` defaults to database.db's
+    process-wide backend."""
     if season not in SEASON_RULES:
         return None
-    engine = _engine()
-    try:
-        rows = _fetch_schedule_grid_rows(engine, season)
-        teams_meta = _fetch_teams_meta(engine, season)
-        team_ranks = _fetch_team_ranks(engine, season)
-        as_of_week = _fetch_ratings_week(engine, season) if SEASON_RULES[season]["kind"] == "projected" else None
-    finally:
-        engine.dispose()
+    load_dotenv()
+    if backend is None:
+        backend = db.get_backend()
+    rows = _fetch_schedule_grid_rows(backend, season)
+    teams_meta = _fetch_teams_meta(backend, season)
+    team_ranks = _fetch_team_ranks(backend, season)
+    as_of_week = _fetch_ratings_week(backend, season) if SEASON_RULES[season]["kind"] == "projected" else None
     if not teams_meta or not rows:
         logger.warning("playoffs: no teams/schedule rows for season=%s; nothing built.", season)
         return None

@@ -1,9 +1,7 @@
 import pandas as pd #type: ignore
 from typing import Dict, List, Tuple, Any
-from sqlalchemy import create_engine, Table, MetaData #type: ignore
-from sqlalchemy.dialects.postgresql import insert #type: ignore
-import os
-from dotenv import load_dotenv #type: ignore
+
+from database import db
 
 def ratings_to_df(ratings: Dict[str, float], records: Dict[str, Any], season: int, week: int) -> pd.DataFrame:
     """
@@ -43,32 +41,20 @@ def ratings_to_df(ratings: Dict[str, float], records: Dict[str, Any], season: in
             print("Skipping fcs team")
     return pd.DataFrame(data)
 
-def insert_model_results_to_db(ratings_df: pd.DataFrame, staging: bool = False):
+def insert_model_results_to_db(ratings_df: pd.DataFrame, staging: bool = False) -> int:
     """
-    Insert model results DataFrames into database tables.
+    Upsert one run's ratings into the `ratings` table, keyed on (team, season, week): every
+    other column (rating, wins, losses, ties) is updated on conflict, so re-running a week is
+    idempotent.
     Args:
-        ratings_df: DataFrame of ratings.
-        fcs_losses_df: DataFrame of FCS losses.
-        records_df: DataFrame of records.
-        table_prefix: Prefix for table names (default "model_").
+        ratings_df: DataFrame from ratings_to_df (team, rating, wins, losses, ties, season, week).
+        staging: a staging run writes nothing. The old ratings_test staging table does not
+            exist on D1, so --staging now only computes and logs ratings (main.py does not call
+            this at all for a staging run; the flag is kept so an accidental call is harmless).
+    Returns:
+        int: the number of rows written (0 for staging).
     """
-    load_dotenv()
-    db_url = (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-    engine = create_engine(db_url)
-    table_name = "ratings" if not staging else "ratings_test"
-    metadata = MetaData()
-    table = Table(table_name, metadata, autoload_with=engine)
-    with engine.begin() as conn:
-        for _, row in ratings_df.iterrows():
-            stmt = insert(table).values(**row.to_dict())
-            update_dict = {c: getattr(stmt.excluded, c) for c in ratings_df.columns if c not in ["team", "season", "week"]}
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["team", "season", "week"],
-                set_=update_dict
-            )
-            conn.execute(stmt)
-    engine.dispose()
+    if staging:
+        print("insert_model_results_to_db: staging run, so no ratings rows are written.")
+        return 0
+    return db.upsert("ratings", ratings_df, ["team", "season", "week"])

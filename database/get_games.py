@@ -1,15 +1,23 @@
 import pandas as pd # type: ignore
 from dotenv import load_dotenv # type: ignore
 import os
-from sqlalchemy import create_engine, Table, MetaData # type:ignore
-from sqlalchemy.dialects.postgresql import insert # type:ignore
 
+from database import db
 from database.cfbd_http import cfbd_get
 from database.game_derivations import compute_margin, compute_winner, compute_alpha
 
 load_dotenv()
 API_KEY = os.getenv("API_KEY")
 BASE_URL = "https://api.collegefootballdata.com"
+
+# Every column get_games_by_year_week returns and _upsert_games writes to `games`.
+GAME_COLUMNS = (
+    "id", "season", "week", "season_type", "start_date", "home_team", "home_score",
+    "away_team", "away_score", "neutral_site", "conference_game", "venue", "venueid",
+    "home_conference", "away_conference", "margin", "winner", "alpha", "notes",
+    "playoff_round_name", "playoff_round_order", "playoff_bracket_slot", "playoff_bowl_name",
+    "playoff_home_seed", "playoff_away_seed",
+)
 
 
 def _extract_playoff_fields(game: dict) -> None:
@@ -77,13 +85,7 @@ def get_games_by_year_week(year, week=None, season_type='regular'):
     # empty-iterrows loop is a clean no-op instead of a raised (if caught)
     # exception on every weekly pipeline run until real data appears.
     if not games_data:
-        return pd.DataFrame(columns=[
-            "id", "season", "week", "season_type", "start_date", "home_team", "home_score",
-            "away_team", "away_score", "neutral_site", "conference_game", "venue", "venueid",
-            "home_conference", "away_conference", "margin", "winner", "alpha", "notes",
-            "playoff_round_name", "playoff_round_order", "playoff_bracket_slot", "playoff_bowl_name",
-            "playoff_home_seed", "playoff_away_seed",
-        ])
+        return pd.DataFrame(columns=list(GAME_COLUMNS))
 
     for game in games_data:
         _extract_playoff_fields(game)
@@ -152,13 +154,9 @@ def get_games_by_year_week(year, week=None, season_type='regular'):
     # exists to avoid.
 
     # Get FBS teams from teams table
-    db_url = (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
+    fbs_teams = db.read_df(
+        "SELECT school FROM teams WHERE season = :season ORDER BY school", {"season": int(year)}
     )
-    engine = create_engine(db_url)
-    fbs_teams = pd.read_sql_query(f"SELECT school FROM teams WHERE season = {year}", engine)
     fbs_team_list = set(fbs_teams['school'].tolist())
 
     # Filter games_df to only FBS teams
@@ -173,31 +171,13 @@ def _upsert_games(games_df):
 
     Shared by load_games_to_db and load_upcoming_games_to_db so there is one upsert code path.
     Returns the number of rows upserted.
+
+    Every column of the frame is written and every non-id column is updated on conflict
+    (ON CONFLICT (id) DO UPDATE). start_date is a tz-aware UTC timestamp from CFBD; the D1 seam
+    stores it as naive-UTC 'YYYY-MM-DD HH:MM:SS' (database/db.py), Postgres as before.
     """
     games_df = games_df.where(pd.notnull(games_df), None)
-
-    db_url = (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-    engine = create_engine(db_url)
-
-    metadata = MetaData()
-    table = Table('games', metadata, autoload_with=engine)
-
-    with engine.begin() as conn:
-        for _, row in games_df.iterrows():
-            stmt = insert(table).values(**row.to_dict())
-            update_dict = {c: getattr(stmt.excluded, c) for c in games_df.columns if c != 'id'}
-            stmt = stmt.on_conflict_do_update(
-                index_elements=['id'],
-                set_=update_dict
-            )
-            conn.execute(stmt)
-
-    engine.dispose()
-    return len(games_df)
+    return db.upsert("games", games_df, ["id"])
 
 
 def load_games_to_db(year, week=None, season_type='regular'):

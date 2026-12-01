@@ -16,7 +16,7 @@ Default (no `--publish`): read-only against the database; writes nothing except 
 
 CREDENTIALS REQUIRED
 --------------------
-  default:    DB_HOST / DB_PORT / DB_USER / DB_PASSWORD / DB_NAME
+  default:    the database settings for DB_BACKEND (DB_* for Postgres, CF_* for D1)
   --publish:  the same, plus R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET_NAME
 
 Usage:
@@ -35,6 +35,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from artifacts.playoffs import SEASON_RULES, load_playoffs_payload, publish_playoffs_artifact  # noqa: E402
+from database.db_failures import run_with_db_failure_check  # noqa: E402
 
 
 def _validate_season(season: int) -> None:
@@ -96,6 +97,11 @@ def _print_summary(payload: dict) -> None:
 
 
 def main() -> None:
+    """Run the script; a database error anywhere ends it with DB_FAILURE and a non-zero exit."""
+    return run_with_db_failure_check(_main)
+
+
+def _main() -> None:
     # INFO so publish_playoffs_artifact's "Published playoffs artifact to R2 key ..." line (the
     # one the workflow greps for) reaches stdout when run standalone.
     logging.basicConfig(level=logging.INFO)

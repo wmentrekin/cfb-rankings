@@ -42,14 +42,20 @@ USAGE
     python scripts/repair_unplayed_game_winners.py --apply    # performs the update
 """
 import argparse
-import os
+import sys
+from pathlib import Path
 
-import pandas as pd  # type: ignore
-from dotenv import load_dotenv  # type: ignore
-from sqlalchemy import create_engine, text  # type: ignore
+# Running this file directly only puts scripts/ on sys.path, not the repo root, so
+# `database` isn't importable without this.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from database import db  # noqa: E402
+from database.db_failures import run_with_db_failure_check  # noqa: E402
+
+# `affected_rows`, not `rows`: ROWS is an SQLite keyword (window frames), so the old alias is
+# not portable to D1.
 SELECT_AFFECTED = """
-SELECT season, COUNT(*) AS rows, MIN(start_date) AS earliest, MAX(start_date) AS latest
+SELECT season, COUNT(*) AS affected_rows, MIN(start_date) AS earliest, MAX(start_date) AS latest
 FROM games
 WHERE home_score = 0 AND away_score = 0 AND winner IS NOT NULL
 GROUP BY season
@@ -71,53 +77,45 @@ WHERE home_score = 0 AND away_score = 0 AND winner IS NOT NULL;
 """
 
 
-def _engine():
-    load_dotenv()
-    return create_engine(
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-
-
 def main():
+    """Run the repair; a database error ends it with DB_FAILURE and a non-zero exit."""
+    return run_with_db_failure_check(_main)
+
+
+def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Perform the update (default: dry run).")
     args = parser.parse_args()
 
-    engine = _engine()
-    try:
-        affected = pd.read_sql_query(SELECT_AFFECTED, engine)
-        if affected.empty:
-            print("Nothing to repair: no 0-0 game carries a winner.")
-            return
+    affected = db.read_df(SELECT_AFFECTED)
+    if affected.empty:
+        print("Nothing to repair: no 0-0 game carries a winner.")
+        return
 
-        print("Rows to repair, by season:")
-        print(affected.to_string(index=False))
-        total = int(affected["rows"].sum())
+    print("Rows to repair, by season:")
+    print(affected.to_string(index=False))
+    total = int(affected["affected_rows"].sum())
 
-        historical = pd.read_sql_query(SAMPLE_AFFECTED, engine)
-        if not historical.empty:
-            print("\nPre-2026 rows (these are real cancelled/postponed games, and have been "
-                  "miscounted in every rating run for their season):")
-            print(historical.to_string(index=False))
+    historical = db.read_df(SAMPLE_AFFECTED)
+    if not historical.empty:
+        print("\nPre-2026 rows (these are real cancelled/postponed games, and have been "
+              "miscounted in every rating run for their season):")
+        print(historical.to_string(index=False))
 
-        if not args.apply:
-            print(f"\nDRY RUN -- {total} row(s) would be repaired. Re-run with --apply to perform it.")
-            return
+    if not args.apply:
+        print(f"\nDRY RUN -- {total} row(s) would be repaired. Re-run with --apply to perform it.")
+        return
 
-        with engine.begin() as conn:
-            result = conn.execute(text(REPAIR))
-        print(f"\nRepaired {result.rowcount} row(s).")
+    # Safe to repeat: it only ever sets winner to NULL on rows still matching the condition.
+    repaired = db.execute(REPAIR, idempotent=True)
+    print(f"\nRepaired {repaired} row(s).")
 
-        remaining = pd.read_sql_query(SELECT_AFFECTED, engine)
-        if remaining.empty:
-            print("Verified: no 0-0 game carries a winner any more.")
-        else:
-            print("WARNING -- rows still affected after the update:")
-            print(remaining.to_string(index=False))
-    finally:
-        engine.dispose()
+    remaining = db.read_df(SELECT_AFFECTED)
+    if remaining.empty:
+        print("Verified: no 0-0 game carries a winner any more.")
+    else:
+        print("WARNING -- rows still affected after the update:")
+        print(remaining.to_string(index=False))
 
 
 if __name__ == "__main__":
