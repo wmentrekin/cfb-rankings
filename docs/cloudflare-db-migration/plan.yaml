@@ -181,4 +181,4 @@ review:
 
 checkpoint:
   required_before_execution: true
-  status: pending
+  status: approved  # user 2026-12-01: "plan sounds good, you can start working"
