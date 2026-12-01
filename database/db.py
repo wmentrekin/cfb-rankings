@@ -342,7 +342,9 @@ def _param_columns(sql: str, params: Any, table: Optional[str] = None
     list index for ``?`` -- for an UPDATE, INSERT, REPLACE or DELETE statement (or, with
     ``table`` given, any SQL fragment such as a WHERE clause). A parameter counts when it is
     compared with a column (``col = ?``, ``col <> :x`` ...) or sits in an
-    ``INSERT INTO t (cols) VALUES (...)`` tuple. Anything else is left out, never guessed.
+    ``INSERT INTO t (cols) VALUES (...)`` tuple. Anything else is left out, never guessed: in
+    particular ``? = col``, ``col IN (?, ...)``, ``LIKE ?`` and a column wrapped in a function
+    (``substr(zip, 1, 3) = ?``) are not mapped, so a number there is still bound as REAL.
     """
     count = 0
 
@@ -617,7 +619,7 @@ class _SQLiteFamilyBackend(Backend):
         D1 binds each JSON number as a REAL, so 30332 sent to a TEXT column is stored as
         '30332.0'. Only parameters _param_columns can tie to a column are changed; the schema
         is only read when one of them is a number."""
-        if not params or isinstance(params, (str, bytes)):
+        if params is None or isinstance(params, (str, bytes)) or len(params) == 0:
             return params
         table, mapping = _param_columns(sql, params, table)
         if not table or not mapping:

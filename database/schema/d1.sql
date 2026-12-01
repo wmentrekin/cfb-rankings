@@ -13,7 +13,8 @@
 --                  object: round_name, round, bracket_slot, bowl_name, home_seed, away_seed)
 --                  and are NULL outside CFP games, which is correct, not a gap.
 --                  playoff_round_order holds playoff.round (round_order is not a field of
---                  that object). playoff_bracket_slot is TEXT on purpose: CFBD documents it
+--                  that object), and seasons ingested before that fix may still hold NULL there
+--                  unless re-ingested. playoff_bracket_slot is TEXT on purpose: CFBD documents it
 --                  as a string, so a non-digit value must not be lost. The seeds are
 --                  schema-level only (never confirmed populated), so consumers degrade to a
 --                  plain bye label when a seed is NULL.

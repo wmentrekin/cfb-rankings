@@ -587,14 +587,14 @@ def test_call_site_sql_runs_with_d1_style_real_number_binding():
     that only works with integer binds (or writes '1.0' into a TEXT column) fails here."""
     import importlib.util
 
-    pg = db.LocalSQLiteBackend(bind_numbers_as_real=True)
-    raw = pg.connection
+    local = db.LocalSQLiteBackend(bind_numbers_as_real=True)
+    raw = local.connection
     raw.executemany(
         "INSERT INTO games (id, season, week, season_type, home_team, away_team, home_score, away_score, "
         "neutral_site, winner, margin, alpha, start_date) VALUES (?, 2026, ?, 'regular', ?, ?, ?, ?, 0, ?, ?, ?, ?)",
         [(i, 1 + i % 3, f"H{i}", f"A{i}", 20, 10, f"H{i}", 10, 0.8, f"2026-09-0{1 + i % 3} 16:00:00")
          for i in range(1, 151)])
-    db.set_backend(pg)
+    db.set_backend(local)
 
     spec = importlib.util.spec_from_file_location(
         "backfill_games", Path(__file__).resolve().parent.parent / "scripts" / "backfill_games.py")
@@ -619,14 +619,14 @@ def test_call_site_sql_runs_with_d1_style_real_number_binding():
     assert ranked["team"].tolist() == ["H1"] and rankings_artifact.previous_week_with_data(None, 2026, 2) is None
 
     from database.game_overrides import UPDATE_GAME, SELECT_GAME
-    assert pg.read_df(SELECT_GAME, {"game_id": 7})["home_team"].tolist() == ["H7"]
-    assert pg.execute(UPDATE_GAME, {"game_id": 7, "home_score": 3, "away_score": 10, "winner": "A7",
+    assert local.read_df(SELECT_GAME, {"game_id": 7})["home_team"].tolist() == ["H7"]
+    assert local.execute(UPDATE_GAME, {"game_id": 7, "home_score": 3, "away_score": 10, "winner": "A7",
                                     "margin": 7, "alpha": 1.2}, idempotent=True) == 1
     assert raw.execute("SELECT home_score, typeof(home_score), winner FROM games WHERE id = 7").fetchone() \
         == (3, "integer", "A7")
     assert raw.execute("SELECT typeof(week), typeof(wins) FROM ratings").fetchall() == [("integer", "integer")]
     assert db.failures() == []
-    pg.close()
+    local.close()
 
 
 def test_logo_coverage_treats_null_and_empty_logos_as_missing(loaded):

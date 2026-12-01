@@ -33,8 +33,8 @@ def _extract_playoff_fields(game: dict) -> None:
     round_order is NOT one of them -- it lives on PlayoffMatchup, which belongs to a different
     endpoint (/playoffs/cfp), never called here. Reading playoff.get("round_order") was
     therefore reading a key that cannot exist on this object, silently returning None every time
-    (why playoff_round_order has been NULL for every season, not just 2025 -- see migration
-    0005's header). `round` is the field that does exist and was presumably intended; the DB
+    (why playoff_round_order has been NULL for every season, not just 2025 -- see the games
+    notes at the top of database/schema/d1.sql). `round` is the field that does exist and was presumably intended; the DB
     column name is unchanged (playoff_round_order), only this extraction's source key changes.
 
     Pulled out to a standalone function (rather than an inline loop in get_games_by_year_week)

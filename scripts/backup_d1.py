@@ -28,10 +28,10 @@ CAVEATS
     the pipeline's runs, for that reason (it has its own concurrency group, so weekly-update's
     cancel-in-progress can never cut an export short).
   * The export reads every row, which counts toward D1's daily rows-read limit.
-  * UNVERIFIED until the first real run: the exact export response shape (the keys
-    `result.at_bookmark`, `result.status`, `result.result.signed_url`, `result.error`,
-    `result.messages` are taken from Cloudflare's API reference, not observed). Parsing is
-    defensive and fails loudly, printing the response, if the shape differs.
+  * The export response shape (`result.at_bookmark`, `result.status`,
+    `result.result.signed_url`, `result.error`, `result.messages`) was confirmed by the first
+    real run on 2026-12-01 (backups/d1/2026-12-01.sql, 16.5 MB). Parsing stays defensive and
+    fails loudly, printing the response, if Cloudflare ever changes it.
 
 RESTORE (outline): download the .sql from R2 and apply it to an empty D1 database, e.g.
   wrangler d1 execute <database> --remote --file=<date>.sql
