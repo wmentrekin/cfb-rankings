@@ -33,7 +33,8 @@ HOW A SEASON IS COPIED (plan R7: a re-copy replaces, never merges)
   For each (table, season) the target's rows for that season are deleted and the source's
   inserted. On D1 that is one DELETE plus LITERAL multi-row INSERT statements (values written
   into the SQL, no bound parameters, so D1's 100-parameter limit does not apply), each under
-  90,000 bytes, sent through D1Client.batch in batches of at most 50 statements. If a request
+  90,000 bytes, sent through D1Client.batch in batches of at most 50 statements and at most
+  MAX_BATCH_BYTES (~1 MB) of SQL, so one request stays well inside D1's 30 s limit. If a request
   fails transiently the whole (table, season) unit is resent from its DELETE, so a unit is
   idempotent. A batch may or may not be all-or-nothing on D1 (that is what --probe measures);
   the verify step that always follows an apply is what proves the result either way.
@@ -103,6 +104,10 @@ DIRECTIONS = ("postgres-to-d1", "d1-to-postgres")
 WRITE_BUDGET = 60_000
 MAX_STATEMENT_BYTES = 90_000
 MAX_BATCH_STATEMENTS = 50
+# Total SQL (UTF-8 bytes) in one batch request. 50 statements of up to 90 KB would be ~4.5 MB;
+# ~1 MB keeps each request well inside D1's 30 s per-request limit. A single statement larger
+# than this (cannot happen while MAX_STATEMENT_BYTES is smaller) is sent on its own.
+MAX_BATCH_BYTES = 1_000_000
 UNIT_ATTEMPTS = 3
 UNIT_BACKOFF_SECONDS = 5.0
 
@@ -338,10 +343,21 @@ def content_hash(info: TableInfo, df) -> str:
 # Copying
 # --------------------------------------------------------------------------------------------
 
-def _batches(statements: list[str], size: Optional[int] = None):
+def _batches(statements: list[str], size: Optional[int] = None, max_bytes: Optional[int] = None):
+    """Batches of at most `size` statements and at most `max_bytes` of SQL (a larger single
+    statement goes alone), in order."""
     size = MAX_BATCH_STATEMENTS if size is None else size
-    for start in range(0, len(statements), size):
-        yield [{"sql": s, "params": []} for s in statements[start:start + size]]
+    max_bytes = MAX_BATCH_BYTES if max_bytes is None else max_bytes
+    batch, total = [], 0
+    for sql in statements:
+        n = len(sql.encode("utf-8"))
+        if batch and (len(batch) >= size or total + n > max_bytes):
+            yield batch
+            batch, total = [], 0
+        batch.append({"sql": sql, "params": []})
+        total += n
+    if batch:
+        yield batch
 
 
 def replace_season_on_d1(d1_backend, info: TableInfo, season: int, df, *,

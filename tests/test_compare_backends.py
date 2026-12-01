@@ -178,6 +178,90 @@ def test_rerate_backends_must_agree_exactly(capsys):
     assert report.failed and "FAIL  Postgres re-rate == D1 re-rate" in out
 
 
+def test_rerate_d1_failure_still_compares_postgres_with_stored(capsys):
+    pg = _stored_backend({"A": 10.5, "B": 9.25})
+    d1 = _stored_backend({"A": 10.5, "B": 9.25})
+    report = cb.Report()
+
+    def rate(season, week):
+        if db._BACKEND is d1:
+            raise RuntimeError("d1 down")
+        return {"A": 10.5, "B": 9.25, "fcs": -1.0}, {"A": [1, 0, 0], "B": [1, 0, 0]}
+
+    cb.check_rerate(report, pg, d1, 2026, 3, rate)
+    out = capsys.readouterr().out
+    assert report.failed
+    assert "FAIL  Postgres re-rate == D1 re-rate" in out and "d1: RuntimeError: d1 down" in out
+    assert "PASS  Postgres re-rate == Postgres stored ratings (2 teams)" in out
+
+
+def test_rerate_postgres_failure_is_reported(capsys):
+    pg = _stored_backend({"A": 10.5})
+    report = cb.Report()
+
+    def rate(season, week):
+        raise RuntimeError("solver blew up")
+
+    cb.check_rerate(report, pg, None, 2026, 3, rate)
+    out = capsys.readouterr().out
+    assert report.failed and "FAIL  Postgres re-rate == Postgres stored ratings" in out
+    assert "solver blew up" in out and "D1 re-rate" not in out
+
+
+class _NoD1:
+    def __getattr__(self, name):
+        raise AssertionError(f"--postgres-only touched D1 ({name})")
+
+
+def _postgres_only(stored, rerated, capsys, monkeypatch):
+    def no_d1(*a, **k):
+        raise AssertionError("--postgres-only built a D1Backend")
+
+    monkeypatch.setattr(cb.db, "D1Backend", no_d1)
+    pg = _stored_backend(stored)
+
+    def rate(season, week):
+        return {**rerated, "fcs": -1.0}, {t: [1, 0, 0] for t in rerated}
+
+    code = cb.main(["--postgres-only", "--season", "2026", "--week", "3"], postgres=pg, d1=_NoD1(),
+                   today=TODAY, rate=rate)
+    return code, capsys.readouterr().out
+
+
+def test_postgres_only_passes_without_d1(capsys, monkeypatch):
+    code, out = _postgres_only({"A": 10.5, "B": 9.25}, {"A": 10.5, "B": 9.25}, capsys, monkeypatch)
+    assert code == 0, out
+    assert "=== (b)" in out and "(Postgres only)" in out
+    for absent in ("=== (a)", "=== (c)", "=== (d)", "D1 re-rate", "d1 usage"):
+        assert absent not in out, absent
+    assert "PASS  Postgres re-rate == Postgres stored ratings (2 teams)" in out
+    assert out.rstrip().endswith(cb.RESULT_PASS)
+
+
+def test_postgres_only_fails_on_a_rank_change(capsys, monkeypatch):
+    code, out = _postgres_only({"A": 10.5, "B": 9.25}, {"A": 9.0, "B": 9.25}, capsys, monkeypatch)
+    assert code == 1
+    assert "FAIL  Postgres re-rate == Postgres stored ratings" in out
+    assert out.rstrip().endswith(cb.RESULT_FAIL)
+
+
+def test_postgres_only_on_the_real_fixture(loaded_postgres, capsys, monkeypatch):
+    monkeypatch.setattr(cb.db, "D1Backend", lambda *a, **k: pytest.fail("built a D1Backend"))
+    code, out = _run(["--postgres-only"], loaded_postgres, _NoD1(), capsys)
+    assert code == 0, out
+    assert f"{SEASON} week {WEEK}" in out
+    assert "PASS  Postgres re-rate == Postgres stored ratings" in out
+    assert out.rstrip().endswith(cb.RESULT_PASS)
+
+
+def test_postgres_only_and_stored_ratings_only_conflict(capsys, monkeypatch):
+    pg = _stored_backend({"A": 10.5})
+    code = cb.main(["--postgres-only", "--stored-ratings-only", "--season", "2026", "--week", "3"],
+                   postgres=pg, d1=_NoD1(), today=TODAY)
+    out = capsys.readouterr().out
+    assert code == 1 and out.rstrip().endswith(cb.RESULT_FAIL)
+
+
 # ---------------------------------------------------------------------------
 # Units: normalisation and diffs
 # ---------------------------------------------------------------------------
@@ -236,8 +320,24 @@ def test_workflow_wiring():
     stored = next(s for s in steps if "--stored-ratings-only" in s)
     assert "inputs.shadow" in stored
     full = next(s for s in steps if "- name: Full comparison" in s)
-    assert steps.index(shadow) < steps.index(stored) < steps.index(full)
+    # (1) full comparison before D1 is touched, (2) shadow run, (3) stored ratings; no full re-run.
+    assert steps.index(full) < steps.index(shadow) < steps.index(stored)
+    assert [s for s in steps if "compare_backends.py --season" in s and "--stored-ratings-only" not in s
+            and "--postgres-only" not in s] == [full]
     assert "inputs.shadow" not in full and "--stored-ratings-only" not in full
+    # Shadow steps run only when the full comparison passed: no always()/failure() overrides.
+    for step in (shadow, stored):
+        assert "always()" not in step and "failure()" not in step
+        assert "inputs.postgres_only != 'true'" in step
+    assert "inputs.postgres_only != 'true'" in full
+    # postgres_only: Postgres secrets only, just the Postgres re-rate vs stored ratings.
+    assert "postgres_only:" in src and "type: boolean" in src.split("postgres_only:")[1].split("concurrency:")[0]
+    pg_only = next(s for s in steps if "--postgres-only" in s)
+    assert "inputs.postgres_only == 'true'" in pg_only
+    assert "DB_HOST: ${{ secrets.DB_HOST }}" in pg_only
+    for absent in ("CF_", "DB_BACKEND", "R2_", "API_KEY"):
+        assert absent not in pg_only, absent
+    assert steps.index(pg_only) < steps.index(full)
     for step in steps:
         if "uv run python" in step:
             for marker in ("DB_FAILURE", "MIGRATION_MISMATCH", "COMPARE_RESULT: FAIL"):

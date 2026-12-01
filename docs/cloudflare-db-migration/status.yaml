@@ -27,7 +27,7 @@ repository_sync:
 branching:
   branch_name: "cloudflare-db-migration"
 summary:
-  current_focus: "execution B1: T1+T2 (seam, D1 client, SQLite schema)"
-  last_completed: "discovery done; user decisions: cut over ASAP, HTTP API only, R2 private prefix backups, drop ratings_test; requirements.yaml and plan.yaml drafted"
+  current_focus: "PR 1 open for user review"
+  last_completed: "T1-T6 done; review approve-with-changes fixed; rehearsal test-week-run 46581913969 green on real Supabase; 931 passed, 1 skipped"
   current_blocker: ""
 pr: {number: null, url: null, status: "not_opened"}

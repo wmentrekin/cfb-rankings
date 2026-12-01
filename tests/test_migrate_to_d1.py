@@ -324,6 +324,40 @@ def test_apply_copies_everything_and_verifies(source, capsys, monkeypatch):
     assert usage and int(usage.group(3)) >= sum(counts.values())
 
 
+def test_batches_cap_statements_and_bytes():
+    assert mig.MAX_BATCH_BYTES <= 1_000_000 and mig.MAX_BATCH_STATEMENTS <= 50
+    assert mig.MAX_STATEMENT_BYTES < mig.MAX_BATCH_BYTES
+    # 40 statements of ~90 KB: the byte cap, not the statement cap, splits them.
+    stmts = [f"-- {i:03d} " + "x" * (mig.MAX_STATEMENT_BYTES - 8) for i in range(40)]
+    batches = list(mig._batches(stmts))
+    assert [st["sql"] for b in batches for st in b] == stmts  # order kept, nothing lost
+    for b in batches:
+        assert len(b) <= mig.MAX_BATCH_STATEMENTS
+        assert sum(len(st["sql"].encode("utf-8")) for st in b) <= mig.MAX_BATCH_BYTES
+        assert all(st["params"] == [] for st in b)
+    assert len(batches) > 1 and max(len(b) for b in batches) == mig.MAX_BATCH_BYTES // mig.MAX_STATEMENT_BYTES
+    # Small statements: the statement cap applies.
+    assert [len(b) for b in mig._batches(["SELECT 1"] * 120)] == [50, 50, 20]
+    # Bytes are counted in UTF-8, and a statement larger than the cap goes alone.
+    assert [len(b) for b in mig._batches(["é" * 3, "a" * 4, "b"], max_bytes=10)] == [2, 1]
+    assert [len(b) for b in mig._batches(["a" * 20, "b", "c"], max_bytes=10)] == [1, 2]
+    assert list(mig._batches([])) == []
+
+
+def test_apply_respects_the_byte_cap(source, capsys, monkeypatch):
+    pg, _ = source
+    monkeypatch.setattr(mig, "MAX_STATEMENT_BYTES", 4000)
+    monkeypatch.setattr(mig, "MAX_BATCH_BYTES", 9000)
+    d1, session = fake_d1()
+    assert mig.main(["--apply"], postgres=pg, d1=d1) == 0
+    out = capsys.readouterr().out
+    assert "MIGRATION_VERIFIED" in out
+    for table in mig.TABLES:
+        assert dump(session.conn, table) == dump(pg.connection, table), table
+    batches = [b["batch"] for b in session.bodies if "batch" in b]
+    assert batches and all(sum(len(st["sql"].encode()) for st in b) <= 9000 for b in batches)
+
+
 def test_recopy_replaces_one_season_and_leaves_others(source, capsys):
     pg, _ = source
     d1, session = fake_d1()

@@ -6,10 +6,15 @@ name: Manual - Compare Backends
 # shadow=false: the full comparison only -- (a) every pipeline read, (b) an in-memory re-rate
 #   from each backend plus the Postgres re-rate against Postgres's stored ratings, (c) the
 #   rankings / Season Grid / Playoffs payloads, (d) stored ratings rows.
-# shadow=true: first runs `main.py --week <week> --no-publish` with DB_BACKEND=d1 -- a real run
-#   against D1 (CFBD ingest into D1, model, ratings written to D1) with no R2 credentials and no
-#   Postgres credentials, so it can neither publish nor touch Postgres -- then compares D1's
-#   stored ratings with Postgres's (--stored-ratings-only), then the full comparison.
+# shadow=true: (1) the full comparison first, while D1 still holds only the migrated data;
+#   then, only if it passed, (2) `main.py --week <week> --no-publish` with DB_BACKEND=d1 -- a real
+#   run against D1 (CFBD ingest into D1, model, ratings written to D1) with no R2 credentials and
+#   no Postgres credentials, so it can neither publish nor touch Postgres -- then (3) compares
+#   D1's stored ratings with Postgres's (--stored-ratings-only). The full comparison is not
+#   repeated after the shadow run.
+# postgres_only=true: only re-rates the week from Postgres in memory and compares it with the
+#   ratings stored in Postgres (--postgres-only). Needs the Postgres secrets only: no CF_* secret
+#   is passed and D1 is never contacted. Overrides shadow.
 #
 # Season defaults to the current season, week to the latest week with ratings in Postgres.
 # Every check must pass before DB_BACKEND is flipped to d1. Each step fails the job when its log
@@ -32,6 +37,11 @@ on:
         default: ''
       shadow:
         description: 'First run main.py on D1 for the week (--no-publish), then compare stored ratings'
+        type: boolean
+        required: false
+        default: false
+      postgres_only:
+        description: 'Only re-rate from Postgres and compare with the ratings stored in Postgres (no D1)'
         type: boolean
         required: false
         default: false
@@ -86,8 +96,59 @@ jobs:
           if [ "$failed" -ne 0 ]; then exit 1; fi
           grep -E '^(season|week)=' resolve.log >> "$GITHUB_OUTPUT"
 
+      - name: Postgres-only re-rate vs stored ratings
+        if: ${{ github.event.inputs.postgres_only == 'true' }}
+        shell: bash
+        # Postgres secrets only: this check never builds a D1 backend.
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          SEASON: ${{ steps.resolve.outputs.season }}
+          WEEK: ${{ steps.resolve.outputs.week }}
+        run: |
+          set +e
+          uv run python scripts/compare_backends.py --season "$SEASON" --week "$WEEK" --postgres-only 2>&1 | tee postgres-only.log
+          status=${PIPESTATUS[0]}
+          set -e
+          failed=0
+          if grep -q "DB_FAILURE" postgres-only.log; then echo "::error::Database error(s) during the check."; failed=1; fi
+          if grep -q "MIGRATION_MISMATCH" postgres-only.log; then failed=1; fi
+          if grep -q "COMPARE_RESULT: FAIL" postgres-only.log; then echo "::error::The Postgres re-rate differs from Postgres's stored ratings."; failed=1; fi
+          if [ "$status" -ne 0 ]; then failed=1; fi
+          exit $failed
+
+      - name: Full comparison
+        # Runs before the shadow run so D1 is compared as migrated, before the shadow run writes to it.
+        if: ${{ github.event.inputs.postgres_only != 'true' }}
+        shell: bash
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          SEASON: ${{ steps.resolve.outputs.season }}
+          WEEK: ${{ steps.resolve.outputs.week }}
+        run: |
+          set +e
+          uv run python scripts/compare_backends.py --season "$SEASON" --week "$WEEK" 2>&1 | tee compare.log
+          status=${PIPESTATUS[0]}
+          set -e
+          failed=0
+          if grep -q "DB_FAILURE" compare.log; then echo "::error::Database error(s) during the comparison."; failed=1; fi
+          if grep -q "MIGRATION_MISMATCH" compare.log; then failed=1; fi
+          if grep -q "COMPARE_RESULT: FAIL" compare.log; then echo "::error::Postgres and D1 differ; do not cut over."; failed=1; fi
+          if [ "$status" -ne 0 ]; then failed=1; fi
+          exit $failed
+
       - name: Shadow run of main.py on D1 (no publish)
-        if: ${{ github.event.inputs.shadow == 'true' }}
+        if: ${{ github.event.inputs.shadow == 'true' && github.event.inputs.postgres_only != 'true' }}
         shell: bash
         # Deliberately no Postgres secrets, no R2 secrets and no deploy hook: this run can
         # only read and write D1 and read CFBD.
@@ -114,7 +175,7 @@ jobs:
           exit $failed
 
       - name: Compare stored ratings after the shadow run
-        if: ${{ github.event.inputs.shadow == 'true' }}
+        if: ${{ github.event.inputs.shadow == 'true' && github.event.inputs.postgres_only != 'true' }}
         shell: bash
         env:
           DB_HOST: ${{ secrets.DB_HOST }}
@@ -136,31 +197,6 @@ jobs:
           if grep -q "DB_FAILURE" stored.log; then echo "::error::Database error(s) during the comparison."; failed=1; fi
           if grep -q "MIGRATION_MISMATCH" stored.log; then failed=1; fi
           if grep -q "COMPARE_RESULT: FAIL" stored.log; then echo "::error::D1's stored ratings differ from Postgres's."; failed=1; fi
-          if [ "$status" -ne 0 ]; then failed=1; fi
-          exit $failed
-
-      - name: Full comparison
-        shell: bash
-        env:
-          DB_HOST: ${{ secrets.DB_HOST }}
-          DB_NAME: ${{ secrets.DB_NAME }}
-          DB_USER: ${{ secrets.DB_USER }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-          DB_PORT: ${{ secrets.DB_PORT }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
-          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
-          SEASON: ${{ steps.resolve.outputs.season }}
-          WEEK: ${{ steps.resolve.outputs.week }}
-        run: |
-          set +e
-          uv run python scripts/compare_backends.py --season "$SEASON" --week "$WEEK" 2>&1 | tee compare.log
-          status=${PIPESTATUS[0]}
-          set -e
-          failed=0
-          if grep -q "DB_FAILURE" compare.log; then echo "::error::Database error(s) during the comparison."; failed=1; fi
-          if grep -q "MIGRATION_MISMATCH" compare.log; then failed=1; fi
-          if grep -q "COMPARE_RESULT: FAIL" compare.log; then echo "::error::Postgres and D1 differ; do not cut over."; failed=1; fi
           if [ "$status" -ne 0 ]; then failed=1; fi
           exit $failed
 

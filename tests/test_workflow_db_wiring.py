@@ -2,7 +2,8 @@
 
 Each workflow that runs Python against the database must:
   * pass DB_BACKEND from the repository variable (default postgres) and the three CF_* secrets
-    on every step that already receives the DB_* secrets, so the cutover is a variable flip;
+    on every step that already receives the DB_* secrets, so the cutover is a variable flip
+    (CF_D1_API_TOKEN only while DB_BACKEND is d1);
   * turn a DB_FAILURE (database/db_failures.py) into a red job -- either by grepping the log
     for the token, or by running the script with nothing (`|| true`, continue-on-error) that
     could hide its non-zero exit.
@@ -40,8 +41,12 @@ EXPECTED_ENV = {
     "DB_BACKEND": "${{ vars.DB_BACKEND || 'postgres' }}",
     "CF_ACCOUNT_ID": "${{ secrets.CF_ACCOUNT_ID }}",
     "CF_D1_DATABASE_ID": "${{ secrets.CF_D1_DATABASE_ID }}",
-    "CF_D1_API_TOKEN": "${{ secrets.CF_D1_API_TOKEN }}",
+    # The token only reaches the job when D1 is the selected backend.
+    "CF_D1_API_TOKEN": "${{ vars.DB_BACKEND == 'd1' && secrets.CF_D1_API_TOKEN || '' }}",
 }
+
+# Workflows that always talk to D1 and so pass the token unconditionally.
+ALWAYS_D1_WORKFLOWS = ["migrate-to-d1.yml", "d1-backup.yml"]
 
 
 def _src(name):
@@ -78,6 +83,16 @@ def test_every_db_step_passes_backend_and_cf_secrets(name):
         # Supabase secrets are kept until Supabase is removed (rollback path).
         for key in ("DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD", "DB_PORT"):
             assert _field(step, key) is not None, f"{name} step {label!r} dropped {key}"
+
+
+@pytest.mark.parametrize("name", DB_WORKFLOWS)
+def test_d1_token_is_never_passed_unconditionally(name):
+    assert "${{ secrets.CF_D1_API_TOKEN }}" not in _src(name), name
+
+
+@pytest.mark.parametrize("name", ALWAYS_D1_WORKFLOWS)
+def test_always_d1_workflows_pass_the_token_unconditionally(name):
+    assert "CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}" in _src(name), name
 
 
 @pytest.mark.parametrize("name", DB_WORKFLOWS)

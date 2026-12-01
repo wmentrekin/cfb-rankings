@@ -27,7 +27,10 @@ the latest week with ratings in Postgres):
       compared with the ratings stored in Postgres for that week (plan R2: proves the ORDER BY
       added to every read did not change published numbers). Exact is a PASS; otherwise it
       passes only if no rank changed and every rating rounds (2 places, as published) the
-      same. The max abs diff and any rank changes are printed either way.
+      same. The max abs diff and any rank changes are printed either way. If the D1 re-rate
+      fails it is reported as a FAIL and the Postgres-vs-stored comparison still runs.
+      --postgres-only runs just the Postgres-vs-stored part: no D1 backend is built, so no
+      CF_* settings are needed.
   (c) PAYLOADS. The rankings, Season Grid and Playoffs payloads built from each backend with
       load_rankings_payload / load_schedule_payload / load_playoffs_payload, compared as JSON
       text (key order included) after removing the generation timestamps ("generated_at_utc",
@@ -44,6 +47,7 @@ USAGE
   python scripts/compare_backends.py                         # current season, latest rated week
   python scripts/compare_backends.py --season 2026 --week 14
   python scripts/compare_backends.py --season 2026 --week 14 --stored-ratings-only
+  python scripts/compare_backends.py --season 2026 --week 14 --postgres-only
   python scripts/compare_backends.py --resolve               # print season=/week= and exit
 """
 
@@ -326,40 +330,54 @@ def _ratings_diff(a: dict, b: dict, labels=LABELS) -> tuple[list, float, list]:
     return problems, max_diff, changes
 
 
+def _rerate(backend, season: int, week: int, rate: Callable[[int, int], Any]):
+    """(ratings, records, error) from rate(season, week) with `backend` as the process-wide backend."""
+    try:
+        with using(backend):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):  # the solver's own diagnostics
+                ratings, records = rate(season, week)
+        return dict(ratings), {k: list(v) for k, v in records.items()}, None
+    except Exception as exc:  # noqa: BLE001 - reported as a FAIL
+        return None, None, f"{type(exc).__name__}: {exc}"
+
+
 def check_rerate(report: Report, pg, d1, season: int, week: int,
                  rate: Callable[[int, int], Any] = _default_rate) -> None:
-    report.section(f"(b) re-rate {season} week {week} in memory")
-    results = []
-    for backend in (pg, d1):
-        try:
-            with using(backend):
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):  # the solver's own diagnostics
-                    ratings, records = rate(season, week)
-            results.append((dict(ratings), {k: list(v) for k, v in records.items()}, None))
-        except Exception as exc:  # noqa: BLE001
-            results.append((None, None, f"{type(exc).__name__}: {exc}"))
-    (ra, rec_a, ea), (rb, rec_b, eb) = results
-    if ea or eb:
-        report.result("re-rate on both backends", False, [f"{LABELS[0]}: {ea or 'ok'}", f"{LABELS[1]}: {eb or 'ok'}"])
+    """Check (b). With d1=None (--postgres-only) only the Postgres re-rate vs stored ratings runs.
+
+    A D1 re-rate failure is a FAIL, but the Postgres-vs-stored comparison still runs."""
+    report.section(f"(b) re-rate {season} week {week} in memory"
+                   + (" (Postgres only)" if d1 is None else ""))
+    ra, rec_a, ea = _rerate(pg, season, week, rate)
+    if d1 is not None:
+        rb, rec_b, eb = _rerate(d1, season, week, rate)
+        if ea or eb:
+            report.result("Postgres re-rate == D1 re-rate", False,
+                          [f"{LABELS[0]}: {ea or 'ok'}", f"{LABELS[1]}: {eb or 'ok'}"])
+        else:
+            problems, max_diff, changes = _ratings_diff(ra, rb)
+            exact = not problems and all(ra[t] == rb[t] for t in ra) and rec_a == rec_b
+            details = problems + [f"max abs diff {max_diff!r}"] + changes[:MAX_DIFFS]
+            if rec_a != rec_b:
+                details.append("records differ: " + "; ".join(diff_values(normalise(rec_a), normalise(rec_b))[:5]))
+            report.result(f"Postgres re-rate == D1 re-rate ({len(ra)} teams incl. fcs)", exact, details)
+    if ea:
+        report.result("Postgres re-rate == Postgres stored ratings", False, [f"{LABELS[0]} re-rate: {ea}"])
         report.end_section()
         return
+    _check_rerate_vs_stored(report, pg, season, week, ra, rec_a)
+    report.end_section()
 
-    problems, max_diff, changes = _ratings_diff(ra, rb)
-    exact = not problems and all(ra[t] == rb[t] for t in ra) and rec_a == rec_b
-    details = problems + [f"max abs diff {max_diff!r}"] + changes[:MAX_DIFFS]
-    if rec_a != rec_b:
-        details.append("records differ: " + "; ".join(diff_values(normalise(rec_a), normalise(rec_b))[:5]))
-    report.result(f"Postgres re-rate == D1 re-rate ({len(ra)} teams incl. fcs)", exact, details)
 
-    # R2: the Postgres re-rate against what Postgres has stored (and published) for the week.
+def _check_rerate_vs_stored(report: Report, pg, season: int, week: int, ra: dict, rec_a: dict) -> None:
+    """R2: the Postgres re-rate against what Postgres has stored (and published) for the week."""
     stored = pg.read_df(
         "SELECT team, rating, wins, losses, ties FROM ratings WHERE season = :season AND week = :week ORDER BY team",
         {"season": int(season), "week": int(week)})
     if stored.empty:
         report.result("Postgres re-rate == Postgres stored ratings", False,
                       [f"Postgres has no stored ratings for {season} week {week}"])
-        report.end_section()
         return
     stored_map = {t: float(r) for t, r in zip(stored["team"], stored["rating"])}
     rerated = {t: float(r) for t, r in ra.items() if t != "fcs"}
@@ -379,7 +397,6 @@ def check_rerate(report: Report, pg, d1, season: int, week: int,
                               if published_same else [])
     report.result(f"Postgres re-rate == Postgres stored ratings ({len(stored_map)} teams)",
                   exact or published_same, details, notes)
-    report.end_section()
 
 
 def build_payloads(backend, season: int, week: int) -> dict:
@@ -471,6 +488,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--week", type=int, default=None)
     p.add_argument("--stored-ratings-only", action="store_true",
                    help="Only compare D1's stored ratings rows with Postgres's (after the shadow run).")
+    p.add_argument("--postgres-only", action="store_true",
+                   help="Only re-rate from Postgres in memory and compare with Postgres's stored ratings "
+                        "(no D1 connection or D1 settings needed).")
     p.add_argument("--resolve", action="store_true",
                    help="Print the season and week the comparison would use (season=N, week=N) and exit.")
     return p
@@ -490,22 +510,35 @@ def _main(argv=None, *, postgres=None, d1=None, today: Optional[date] = None,
         print(f"Postgres has no ratings for {season}; pass --week.")
         print(RESULT_FAIL)
         return 1
-    d1 = d1 if d1 is not None else db.D1Backend()
-    print(f"Comparing Postgres and D1 for season {season} week {week}"
-          f"{' (stored ratings only)' if args.stored_ratings_only else ''}. Nothing is written or uploaded.")
+    if args.postgres_only and args.stored_ratings_only:
+        print("--postgres-only and --stored-ratings-only cannot be combined.")
+        print(RESULT_FAIL)
+        return 1
+    if args.postgres_only:
+        d1 = None  # never built: no D1 settings are read and nothing reaches Cloudflare
+        print(f"Re-rating {season} week {week} from Postgres and comparing with Postgres's stored ratings. "
+              "Nothing is written or uploaded.")
+    else:
+        d1 = d1 if d1 is not None else db.D1Backend()
+        print(f"Comparing Postgres and D1 for season {season} week {week}"
+              f"{' (stored ratings only)' if args.stored_ratings_only else ''}. Nothing is written or uploaded.")
+    backends = [b for b in (pg, d1) if b is not None]
     report = Report()
-    start = {id(b): dict(b.usage()) for b in (pg, d1)}
+    start = {id(b): dict(b.usage()) for b in backends}
     try:
-        if not args.stored_ratings_only:
+        if args.postgres_only:
+            check_rerate(report, pg, None, season, week, rate)
+        elif not args.stored_ratings_only:
             check_reads(report, pg, d1, season, week, today)
             check_rerate(report, pg, d1, season, week, rate)
             check_payloads(report, pg, d1, season, week)
-        check_stored_ratings(report, pg, d1, season, week)
+        if not args.postgres_only:
+            check_stored_ratings(report, pg, d1, season, week)
     except DatabaseError as exc:
         db.record_failure(exc)
         raise
     finally:
-        for backend in (pg, d1):  # this run's share of each backend's counters
+        for backend in backends:  # this run's share of each backend's counters
             u, s0 = backend.usage(), start[id(backend)]
             n = {k: int(u.get(k, 0) or 0) - int(s0.get(k, 0) or 0) for k in ("requests", "rows_read", "rows_written")}
             print(f"{u.get('backend')} usage: requests={n['requests']} rows_read={n['rows_read']} "

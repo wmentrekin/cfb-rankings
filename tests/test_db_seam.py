@@ -820,3 +820,123 @@ def test_sort_rows_is_code_point_order_whatever_the_backend_returned():
 def test_sort_rows_empty_frame_keeps_columns():
     out = db.sort_rows(pd.DataFrame(columns=["team", "rating"]), ["team"])
     assert list(out.columns) == ["team", "rating"] and out.empty
+
+
+# ---------------------------------------------------------------------------------------------
+# PostgresBackend SQL compiles under the real psycopg2 dialect (no database reached)
+# ---------------------------------------------------------------------------------------------
+
+def _compile_for_psycopg2(sql, params):
+    from sqlalchemy import text
+    from sqlalchemy.dialects.postgresql import psycopg2
+
+    sql2, bind = db._sqlalchemy_named(sql, params)
+    compiled = text(sql2).bindparams(**bind).compile(dialect=psycopg2.dialect())
+    assert set(compiled.params) == set(bind), (sql, compiled.params, bind)
+    for name in bind:
+        assert f"%({name})s" in str(compiled), (sql, str(compiled))
+    return str(compiled)
+
+
+class _RecordingBackend(db.LocalSQLiteBackend):
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def read_df(self, sql, params=None):
+        self.seen.append((sql, params))
+        return super().read_df(sql, params)
+
+
+def _call_site_sql():
+    """The parameterised SQL the pipeline's read call sites send, captured on an empty database."""
+    import main as pipeline_main
+    import season_end
+    from artifacts import playoffs, rankings, schedule
+    from model import process_data
+
+    rec = _RecordingBackend()
+    calls = [
+        lambda: process_data.get_games_by_year_week(2026, 3),
+        lambda: process_data.get_games_by_year_week(2026),
+        lambda: process_data.get_fbs_teams_by_year(2026),
+        lambda: season_end.read_season_state(2026),
+        lambda: rankings.get_ratings_with_conference(rec, 2026, 3),
+        lambda: rankings.previous_week_with_data(rec, 2026, 3),
+        lambda: schedule._fetch_schedule_grid_rows(rec, 2026),
+        lambda: schedule._fetch_teams_meta(rec, 2026),
+        lambda: schedule._fetch_non_fbs_logos(rec, 2026),
+        lambda: schedule._fetch_team_ranks(rec, 2026),
+        lambda: playoffs._fetch_ratings_week(rec, 2026),
+        lambda: pipeline_main.teams_exist_for_year(2026),
+        lambda: pipeline_main.non_fbs_logo_coverage_is_complete(2026),
+        lambda: pipeline_main.regular_week_has_games(2026, 3),
+    ]
+    previous = db._BACKEND
+    db.set_backend(rec)
+    try:
+        for call in calls:
+            try:
+                call()
+            except Exception:  # noqa: BLE001 - an empty database may stop a caller early; SQL already seen
+                pass
+    finally:
+        db.set_backend(previous)
+        rec.close()
+        db.clear_failures()
+    return rec.seen
+
+
+def test_postgres_check_columns_query_compiles_for_psycopg2(sa_sqlite_backend, monkeypatch):
+    seen = {}
+
+    def spy(self, sql, params=None):
+        seen["sql"], seen["params"] = sql, params
+        return pd.DataFrame({"column_name": ["team", "rating"]})
+
+    monkeypatch.setattr(db.PostgresBackend.read_df, "__wrapped__", spy.__get__(None, db.PostgresBackend),
+                        raising=False)
+    sa_sqlite_backend.check_columns("ratings", ["team", "rating"])
+    compiled = _compile_for_psycopg2(seen["sql"], seen["params"])
+    assert "information_schema.columns" in compiled and "%(t)s" in compiled
+
+
+def test_call_site_sql_compiles_for_psycopg2():
+    seen = _call_site_sql()
+    with_params = [(sql, params) for sql, params in seen if params]
+    assert len(with_params) >= 12, [s for s, _ in seen]
+    for sql, params in with_params:
+        _compile_for_psycopg2(sql, params)
+    # Positional ? params (backfill_games) and literal colons / casts.
+    _compile_for_psycopg2("SELECT id FROM games WHERE id IN (?, ?, ?) ORDER BY id", [1, 2, 3])
+    compiled = _compile_for_psycopg2(
+        "SELECT '12:30'::text AS t FROM games WHERE season = :season AND season_type = 'regular'", {"season": 1})
+    assert "'12:30'::text" in compiled
+
+
+def test_postgres_driver_errors_map_to_database_errors(sa_sqlite_backend):
+    from sqlalchemy.exc import IntegrityError, OperationalError
+
+    def raiser(exc):
+        def boom(*a, **k):
+            raise exc
+        return boom
+
+    b = sa_sqlite_backend
+    b._table = raiser(OperationalError("SELECT 1", {}, Exception("server closed the connection")))
+    with pytest.raises(db.DatabaseTransientError, match="server closed"):
+        b.upsert("ratings", [{"team": "A"}], ["team"])
+    b._table = raiser(IntegrityError("INSERT", {}, Exception("duplicate key")))
+    with pytest.raises(db.DatabaseError, match="duplicate key") as info:
+        b.upsert("ratings", [{"team": "A"}], ["team"])
+    assert type(info.value) is db.DatabaseError
+    assert len(db.failures()) == 2
+
+
+def test_postgres_upsert_unknown_column_is_a_schema_error(sa_sqlite_backend):
+    from sqlalchemy import Column, Integer, MetaData, String, Table
+
+    table = Table("ratings", MetaData(), Column("team", String), Column("season", Integer))
+    sa_sqlite_backend._table = lambda name: table
+    with pytest.raises(DatabaseSchemaError, match="no column named bogus"):
+        sa_sqlite_backend.upsert("ratings", [{"team": "A", "season": 1, "bogus": 2}], ["team", "season"])

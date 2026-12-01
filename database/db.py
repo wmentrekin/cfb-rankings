@@ -54,9 +54,13 @@ upsert and replace_rows). replace_rows is retried as a whole unit -- the DELETE 
 again -- never one request in the middle of it.
 
 Errors: every backend raises ``DatabaseSchemaError`` for a missing table or column (on Postgres
-that is any SQLAlchemy CompileError or ProgrammingError, which is what main.py treated as a schema
-mismatch before), ``DatabaseQuotaError`` for an exhausted D1 plan limit, and
-``DatabaseTransientError``/``DatabaseError`` otherwise. Every exception that escapes a backend
+that is any SQLAlchemy CompileError, ProgrammingError or NoSuchTableError, which is what main.py
+treated as a schema mismatch before, and an upsert column the table does not have),
+``DatabaseQuotaError`` for an exhausted D1 plan limit, and ``DatabaseTransientError``/
+``DatabaseError`` otherwise (on Postgres: SQLAlchemy OperationalError -> DatabaseTransientError,
+any other DBAPIError -> DatabaseError; Postgres is never retried). Errors raised before the
+database is reached -- ValueError for bad parameters or values, ImportError for a missing driver
+-- are not mapped. Every exception that escapes a backend
 method is also appended to a module-level failure log (``record_failure``/``failures``), so an
 entry point can print a DB_FAILURE marker at the end of a run even if a caller swallowed the
 exception.
@@ -693,12 +697,21 @@ def _schema_errors() -> tuple:
 
 
 def _pg_mapped(method: Callable) -> Callable:
-    """Turn the SQLAlchemy errors main.py treated as a schema mismatch into DatabaseSchemaError."""
+    """Turn the SQLAlchemy errors main.py treated as a schema mismatch into DatabaseSchemaError,
+    OperationalError (connection lost, timeout) into DatabaseTransientError and any other DBAPI
+    error into DatabaseError."""
     def wrapper(*args, **kwargs):
+        from sqlalchemy.exc import DBAPIError, OperationalError  # type: ignore
         try:
             return method(*args, **kwargs)
-        except _schema_errors() as exc:
+        except DatabaseError:
+            raise
+        except _schema_errors() as exc:  # before DBAPIError: ProgrammingError is one
             raise DatabaseSchemaError(f"{type(exc).__name__}: {exc}") from exc
+        except OperationalError as exc:
+            raise DatabaseTransientError(f"{type(exc).__name__}: {exc}") from exc
+        except DBAPIError as exc:
+            raise DatabaseError(f"{type(exc).__name__}: {exc}") from exc
 
     wrapper.__name__ = method.__name__
     wrapper.__doc__ = method.__doc__
@@ -775,6 +788,7 @@ class PostgresBackend(Backend):
         if not records:
             return 0
         tbl = self._table(table)
+        _missing_columns_error(table, [c.name for c in tbl.columns], columns)
         self._usage["requests"] += 1
         with self.engine.begin() as conn:
             for record in records:
