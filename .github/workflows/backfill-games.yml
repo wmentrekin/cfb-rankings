@@ -96,7 +96,7 @@ jobs:
           uv run python scripts/backfill_games.py \
             --season "$SEASON" \
             --season-type "$SEASON_TYPE" \
-            $EXTRA_ARGS > output.log 2>&1
+            $EXTRA_ARGS > output.log 2>&1 || { status=$?; tail -n 200 output.log; exit $status; }
           tail -n 200 output.log
 
       - name: Fail job on database failure

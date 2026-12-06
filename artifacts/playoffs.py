@@ -110,8 +110,12 @@ SEASON_RULES: Dict[int, Dict[str, Any]] = {
         # Selection Day: the committee's final rankings and the bracket (collegefootballplayoff.com).
         # Published with the projection so the site can say when the real field is announced.
         "selection_date": "2026-12-06",
-        # Once the bracket is the actual one, add "actual_first_out" here as for 2025; until
-        # then the actual 2026 bracket publishes with an empty first_out.
+        # The first teams left out, as (team, CFP committee rank), from the committee's final
+        # rankings of December 6, 2026. Entered by hand as for 2025. USC (12) and Alabama (13)
+        # are confirmed by NCAA.com and On3; the committee's Nos. 14 and 15 are not yet
+        # confirmed by a source, so they are left out rather than guessed. Used only once the
+        # stored CFP rows switch 2026 to the actual bracket; the projection ignores it.
+        "actual_first_out": [("USC", 12), ("Alabama", 13)],
         "round_dates": {
             ROUND_FIRST: "Dec 18-19",
             ROUND_QF: "Dec 30 - Jan 1",

@@ -10,7 +10,17 @@ name: Weekly Rankings - Auto Update
 
 on:
   schedule:
-    # Every Sunday at 07:00 UTC = 03:00 ET, ALL YEAR. Do not switch this off after the
+    # Every Sunday at 06:23 UTC = 01:23 ET, ALL YEAR, plus a BACKUP firing at 13:41 UTC.
+    #
+    # WHY TWO LINES, AND WHY NOT ON THE HOUR: GitHub runs scheduled workflows best-effort. A
+    # cron line only queues the run; GitHub can start it hours late under load (the 07:00 slot
+    # started at 15:55 and 16:01 UTC on Nov 29 and Dec 6, 2026) or drop it. Load peaks at the
+    # top of the hour, so both lines sit on odd minutes, and the second catches a dropped or
+    # badly delayed first. The run is idempotent, so two firings on the same day are safe: in
+    # season the second re-rates the same week to the same result; after the season it only
+    # refreshes the Season Grid and bracket. The gate below lists both as weekly schedules.
+    #
+    # Do not switch these off after the season. Do not switch this off after the
     # season: the run works out for itself what there is to do (season_end.py). In season it
     # rates and publishes the week. After conference championship week it stops computing
     # rankings and only brings in bowl and playoff results for the Season Grid and the bracket.
@@ -22,7 +32,8 @@ on:
     # were removed once the delayed run had shipped. Prefer that shape again -- a dated one-off
     # plus a gate that self-disarms -- over moving this line, and delete both afterwards, since
     # a bare `cron: '0 7 8 9 *'` recurs every year.
-    - cron: '0 7 * * 0'
+    - cron: '23 6 * * 0'
+    - cron: '41 13 * * 0'
     # DATED ONE-OFFS for the 2026 playoff field (selection day is Sunday Dec 6, 2026; the
     # regular Sunday run above fires before the bracket is announced). These re-run the
     # pipeline on the Monday and Tuesday after, so the postseason ingest picks up the real
@@ -31,8 +42,8 @@ on:
     # late; the run is idempotent. A bare dated cron recurs EVERY year, so the `gate` job
     # below only lets these fire in 2026. Delete both lines and the gate's year check once
     # the 2026 bracket has shipped.
-    - cron: '0 9 7 12 *'
-    - cron: '0 9 8 12 *'
+    - cron: '17 9 7 12 *'
+    - cron: '17 9 8 12 *'
   workflow_dispatch:
     inputs:
       week:
@@ -58,7 +69,9 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
         run: |
           RUN=true
-          if [ "$EVENT_NAME" = "schedule" ] && [ "$SCHEDULE" != "0 7 * * 0" ]; then
+          # The two weekly Sunday schedules; anything else is a dated one-off.
+          WEEKLY="23 6 * * 0|41 13 * * 0"
+          if [ "$EVENT_NAME" = "schedule" ] && ! printf '%s\n' "$WEEKLY" | tr '|' '\n' | grep -qxF "$SCHEDULE"; then
             if [ "$(date -u +%Y)" != "2026" ]; then
               RUN=false
               echo "Dated one-off schedule '$SCHEDULE' is expired (not 2026); skipping."
