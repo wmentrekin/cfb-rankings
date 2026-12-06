@@ -193,6 +193,35 @@ def load_games_to_db(year, week=None, season_type='regular'):
     games_df = get_games_by_year_week(year, week, season_type)
     _upsert_games(games_df)
     print(f"Games for year {year} week {week} loaded into DB (upsert completed).")
+    if season_type == 'postseason':
+        retired = retire_manual_cfp_rows(year)
+        if retired:
+            print(f"Retired {retired} hand-entered CFP row(s) for {year}: CFBD now lists those games.")
+
+
+# Hand-entered games (scripts/manual_games.py) use ids from here up; CFBD's are around 4e8.
+MANUAL_ID_FLOOR = 990_000_000
+
+# A hand-entered CFP game is retired as soon as CFBD lists a CFP game for its HOME team (the
+# hand-entered home side is always a real seeded team; the away side may be "TBD", so it is never
+# used to match). Matching on the team rather than the round name keeps this independent of
+# CFBD's exact round labels, and it is safe: a team's earliest CFBD CFP row is the game it was
+# hand-entered for (a bye team first appears in its quarterfinal).
+_RETIRE_MANUAL_CFP_SQL = (
+    "DELETE FROM games WHERE season = :season AND id >= :floor "
+    "AND playoff_round_name IS NOT NULL AND playoff_round_name <> '' "
+    "AND EXISTS (SELECT 1 FROM games c WHERE c.season = :season AND c.id < :floor "
+    "AND c.playoff_round_name IS NOT NULL AND c.playoff_round_name <> '' "
+    "AND (c.home_team = games.home_team OR c.away_team = games.home_team))"
+)
+
+
+def retire_manual_cfp_rows(year):
+    """Delete hand-entered CFP rows that CFBD's own rows now cover, so a game is never stored
+    twice. Returns the number of rows deleted. Idempotent; a no-op when nothing was hand-entered."""
+    return db.execute(
+        _RETIRE_MANUAL_CFP_SQL, {"season": int(year), "floor": MANUAL_ID_FLOOR}, idempotent=True,
+    ) or 0
 
 
 def load_upcoming_games_to_db(year, after_week):
