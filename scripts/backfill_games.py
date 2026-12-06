@@ -51,7 +51,7 @@ artifact is a separate, deliberate step (scripts/publish_season_schedule_artifac
 
 CREDENTIALS REQUIRED
 --------------------
-API_KEY (CFBD) plus DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME. Run it wherever those are
+API_KEY (CFBD) plus CF_ACCOUNT_ID/CF_D1_DATABASE_ID/CF_D1_API_TOKEN (D1). Run it wherever those are
 set -- locally with a populated .env, or via .github/workflows/backfill-games.yml, which
 supplies the same GitHub Actions secrets the scheduled pipeline uses.
 
@@ -87,9 +87,9 @@ IDS_PER_QUERY = 100
 
 def _existing_ids(game_ids, backend=None):
     """The subset of `game_ids` already present in `games`. Empty input short-circuits without
-    a query -- an `IN ()` with no elements is a syntax error in Postgres and SQLite, not an
-    empty set. Larger inputs are read in chunks of IDS_PER_QUERY ids (`id IN (?, ?, ...)`, which
-    runs on every backend; Postgres's `= ANY(:ids)` does not run on D1)."""
+    a query -- an `IN ()` with no elements is a syntax error in SQLite, not an empty set. Larger
+    inputs are read in chunks of IDS_PER_QUERY ids (`id IN (?, ?, ...)`), which keeps each
+    statement under D1's 100-parameter limit."""
     ids = list(dict.fromkeys(int(i) for i in game_ids))
     if not ids:
         return set()

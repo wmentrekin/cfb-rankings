@@ -33,8 +33,8 @@ def _extract_playoff_fields(game: dict) -> None:
     round_order is NOT one of them -- it lives on PlayoffMatchup, which belongs to a different
     endpoint (/playoffs/cfp), never called here. Reading playoff.get("round_order") was
     therefore reading a key that cannot exist on this object, silently returning None every time
-    (why playoff_round_order has been NULL for every season, not just 2025 -- see migration
-    0005's header). `round` is the field that does exist and was presumably intended; the DB
+    (why playoff_round_order has been NULL for every season, not just 2025 -- see the games
+    notes at the top of database/schema/d1.sql). `round` is the field that does exist and was presumably intended; the DB
     column name is unchanged (playoff_round_order), only this extraction's source key changes.
 
     Pulled out to a standalone function (rather than an inline loop in get_games_by_year_week)
@@ -144,7 +144,7 @@ def get_games_by_year_week(year, week=None, season_type='regular'):
     # playoff_home_seed/playoff_away_seed: same nullable-int, no-fillna discipline as
     # playoff_round_order above -- null for every non-CFP-bracket row, which is correct, not a
     # gap. K8: schema-confirmed only (GamePlayoff's home_seed/away_seed), never verified against
-    # a live CFBD payload from this sandbox -- see migration 0005's header.
+    # a live CFBD payload from this sandbox -- see the games notes in database/schema/d1.sql.
     games_df['playoff_home_seed'] = pd.to_numeric(games_df['playoff_home_seed'], errors="coerce").astype("Int64")
     games_df['playoff_away_seed'] = pd.to_numeric(games_df['playoff_away_seed'], errors="coerce").astype("Int64")
     # playoff_bracket_slot is documented by CFBD as a STRING field (not
@@ -174,7 +174,7 @@ def _upsert_games(games_df):
 
     Every column of the frame is written and every non-id column is updated on conflict
     (ON CONFLICT (id) DO UPDATE). start_date is a tz-aware UTC timestamp from CFBD; the D1 seam
-    stores it as naive-UTC 'YYYY-MM-DD HH:MM:SS' (database/db.py), Postgres as before.
+    stores it as naive-UTC 'YYYY-MM-DD HH:MM:SS' (database/db.py).
     """
     games_df = games_df.where(pd.notnull(games_df), None)
     return db.upsert("games", games_df, ["id"])

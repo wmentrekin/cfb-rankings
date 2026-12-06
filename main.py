@@ -66,9 +66,8 @@ def non_fbs_logo_coverage_is_complete(year):
         )['n'].iloc[0])
         # The non-FBS opponents on this season's schedules, each with its stored logos (NULL
         # when it has no non_fbs_teams row). "Has a usable logo" -- a non-NULL, non-empty logos
-        # array, what Postgres's array_length(logos, 1) > 0 tested -- is decided in Python
-        # below, because array_length is Postgres-only and logos is text[] there but JSON text
-        # on D1; the seam hands back a list (or None) on both.
+        # array -- is decided in Python below: logos is stored as JSON text, and the seam hands
+        # it back as a list (or None).
         opponents = db.read_df(
             "SELECT o.school AS school, n.logos AS logos FROM ("
             "  SELECT DISTINCT sg.opponent AS school FROM schedule_grid sg "
@@ -86,9 +85,7 @@ def non_fbs_logo_coverage_is_complete(year):
 
 
 def _has_logo(logos) -> bool:
-    """True for a non-empty logos array. NULL (None/NaN) and an empty array are both "no logo",
-    exactly as `logos IS NOT NULL AND array_length(logos, 1) > 0` was in Postgres (array_length
-    of an empty array is NULL there, so `> 0` is not true)."""
+    """True for a non-empty logos array. NULL (None/NaN) and an empty array are both "no logo"."""
     if logos is None:
         return False
     if isinstance(logos, float) and pd.isnull(logos):
@@ -205,21 +202,20 @@ def resolve_target_week(year: int, today: date, season_start_override=None) -> i
 
 # A schema mismatch is not "they may already be loaded".
 #
-# load_games_to_db reflects the live `games` table and does insert(table).values(**row).
 # When get_games.py starts emitting a column the database does not have yet -- the exact
-# state between merging a migration and applying it -- SQLAlchemy raises CompileError
-# ("Unconsumed column names: ...") at compile time, before a single row is written. The
-# blocks below used to fold that in with every other exception and log "they may already be
-# loaded", so ingest died completely, the run carried on against stale games, rated them,
-# and published the result. Every subsequent run would fail identically and report success.
+# state between merging a schema change and applying it to D1 -- the write fails before a
+# single row is stored. The blocks below used to fold that in with every other exception and
+# log "they may already be loaded", so ingest died completely, the run carried on against
+# stale games, rated them, and published the result. Every subsequent run would fail
+# identically and report success.
 #
 # So a schema-shaped failure is separated out: it stops the run rather than publishing
 # rankings derived from data that was never loaded, and it carries a marker the workflow
 # greps for, because main.py's own exit code is invisible behind `|| true`.
 #
-# Every database backend (database/db.py) raises DatabaseSchemaError for a missing table or
-# column: on Postgres that is the CompileError/ProgrammingError this tuple used to name, on D1
-# SQLite's "no such table/column" and "has no column named".
+# The database seam (database/db.py) raises DatabaseSchemaError for a missing table or column:
+# on D1 that is SQLite's "no such table/column" and "has no column named", and check_columns
+# raises it from PRAGMA table_info before the first write.
 INGEST_FAILURE_MARKER = "INGEST_FAILURE"
 _SCHEMA_ERRORS = (DatabaseSchemaError,)
 
@@ -489,7 +485,7 @@ def _run():
     try:
         backend_name = db.get_backend().name
     except Exception as e:
-        # A misconfigured backend (DB_BACKEND=d1 without its CF_* settings, or an unknown value).
+        # A misconfigured backend (a CF_ACCOUNT_ID / CF_D1_DATABASE_ID / CF_D1_API_TOKEN missing).
         # Building it is not itself a database call, so record it for the DB_FAILURE line.
         db.record_failure(e)
         logger.exception("Cannot open the database (%s). Exiting before any work.", e)

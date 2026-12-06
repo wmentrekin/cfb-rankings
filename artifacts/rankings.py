@@ -11,7 +11,7 @@ from database import db
 # still fall back to Python's default stderr handler when this module is used standalone.
 logger = logging.getLogger("cfb_lp")
 
-# Maps teams.conference raw values (as stored in Postgres, sourced from CFBD) to the standardized
+# Maps teams.conference raw values (as stored in the database, sourced from CFBD) to the standardized
 # display strings the rankings artifact should expose. Covers the 11 raw values confirmed present
 # in teams.conference for season=2026 via direct DB query. An unmapped raw value (e.g. from future
 # conference realignment) is passed through unchanged rather than raising -- see build_payload().
