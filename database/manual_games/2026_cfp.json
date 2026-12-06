@@ -2,12 +2,12 @@
   "_note": "Hand-entered 2026 College Football Playoff games, announced Dec 6, 2026, for the weeks before CFBD lists them. Load with scripts/manual_games.py (dry run by default; --apply writes, --remove --apply deletes exactly these ids once CFBD lists the real games). Keys starting with '_' are comments and are never written. Rows are `games` rows: start_date is naive UTC; home/away_conference left null are filled from `teams` at load time; scores, margin and winner stay null until played; alpha is what ingest derives for an unplayed game (1.2 at a campus site, 1.0 at a neutral site).",
   "games": [
     {
-      "_note": "Kickoff time placeholder: the real slot (Fri Dec 18 8pm ET, or Sat Dec 19 12pm / 3:30pm / 7:30pm ET) is not known yet. Replace start_date with the UTC kickoff, 'YYYY-MM-DD HH:MM:SS'.",
+      "_note": "Kickoff from CBS Sports schedule (ET), stored as UTC.",
       "id": 990002601,
       "season": 2026,
       "week": 1,
       "season_type": "postseason",
-      "start_date": "2026-12-19 17:00:00",
+      "start_date": "2026-12-19 20:30:00",
       "home_team": "Texas",
       "home_score": null,
       "away_team": "Boise State",
@@ -30,12 +30,12 @@
       "playoff_away_seed": 12
     },
     {
-      "_note": "Kickoff time placeholder: the real slot (Fri Dec 18 8pm ET, or Sat Dec 19 12pm / 3:30pm / 7:30pm ET) is not known yet. Replace start_date with the UTC kickoff, 'YYYY-MM-DD HH:MM:SS'.",
+      "_note": "Kickoff from CBS Sports schedule (ET), stored as UTC.",
       "id": 990002602,
       "season": 2026,
       "week": 1,
       "season_type": "postseason",
-      "start_date": "2026-12-19 17:00:00",
+      "start_date": "2026-12-19 01:00:00",
       "home_team": "BYU",
       "home_score": null,
       "away_team": "Indiana",
@@ -58,7 +58,7 @@
       "playoff_away_seed": 9
     },
     {
-      "_note": "Kickoff time placeholder: the real slot (Fri Dec 18 8pm ET, or Sat Dec 19 12pm / 3:30pm / 7:30pm ET) is not known yet. Replace start_date with the UTC kickoff, 'YYYY-MM-DD HH:MM:SS'.",
+      "_note": "Kickoff from CBS Sports schedule (ET), stored as UTC.",
       "id": 990002603,
       "season": 2026,
       "week": 1,
@@ -86,12 +86,12 @@
       "playoff_away_seed": 11
     },
     {
-      "_note": "Kickoff time placeholder: the real slot (Fri Dec 18 8pm ET, or Sat Dec 19 12pm / 3:30pm / 7:30pm ET) is not known yet. Replace start_date with the UTC kickoff, 'YYYY-MM-DD HH:MM:SS'.",
+      "_note": "Kickoff from CBS Sports schedule (ET), stored as UTC.",
       "id": 990002604,
       "season": 2026,
       "week": 1,
       "season_type": "postseason",
-      "start_date": "2026-12-19 17:00:00",
+      "start_date": "2026-12-20 00:30:00",
       "home_team": "Miami",
       "home_score": null,
       "away_team": "Texas Tech",
@@ -114,12 +114,12 @@
       "playoff_away_seed": 10
     },
     {
-      "_note": "Placeholder date and bowl: quarterfinals are Dec 30 - Jan 1 and the bowl for this game is not confirmed (Georgia = Peach Bowl is reported, unconfirmed). Replace start_date (UTC) and set playoff_bowl_name once known. Opponent is CFBD's 'TBD' placeholder until the first round is played.",
+      "_note": "Bowl from Yahoo Sports/Deseret News (top seeds chose sites); kickoff from CBS Sports (ET), stored as UTC.",
       "id": 990002605,
       "season": 2026,
       "week": 1,
       "season_type": "postseason",
-      "start_date": "2027-01-01 17:00:00",
+      "start_date": "2027-01-01 21:00:00",
       "home_team": "Georgia",
       "home_score": null,
       "away_team": "TBD",
@@ -137,17 +137,17 @@
       "playoff_round_name": "Quarterfinal",
       "playoff_round_order": null,
       "playoff_bracket_slot": null,
-      "playoff_bowl_name": null,
+      "playoff_bowl_name": "Peach Bowl",
       "playoff_home_seed": 1,
       "playoff_away_seed": null
     },
     {
-      "_note": "Placeholder date and bowl: quarterfinals are Dec 30 - Jan 1 and the bowl for this game is not confirmed (Georgia = Peach Bowl is reported, unconfirmed). Replace start_date (UTC) and set playoff_bowl_name once known. Opponent is CFBD's 'TBD' placeholder until the first round is played.",
+      "_note": "Bowl from Yahoo Sports/Deseret News (top seeds chose sites); kickoff from CBS Sports (ET), stored as UTC.",
       "id": 990002606,
       "season": 2026,
       "week": 1,
       "season_type": "postseason",
-      "start_date": "2027-01-01 17:00:00",
+      "start_date": "2026-12-31 00:30:00",
       "home_team": "Utah",
       "home_score": null,
       "away_team": "TBD",
@@ -165,12 +165,12 @@
       "playoff_round_name": "Quarterfinal",
       "playoff_round_order": null,
       "playoff_bracket_slot": null,
-      "playoff_bowl_name": null,
+      "playoff_bowl_name": "Fiesta Bowl",
       "playoff_home_seed": 2,
       "playoff_away_seed": null
     },
     {
-      "_note": "Placeholder date and bowl: quarterfinals are Dec 30 - Jan 1 and the bowl for this game is not confirmed (Georgia = Peach Bowl is reported, unconfirmed). Replace start_date (UTC) and set playoff_bowl_name once known. Opponent is CFBD's 'TBD' placeholder until the first round is played.",
+      "_note": "Bowl from Yahoo Sports/Deseret News (top seeds chose sites); kickoff from CBS Sports (ET), stored as UTC.",
       "id": 990002607,
       "season": 2026,
       "week": 1,
@@ -193,17 +193,17 @@
       "playoff_round_name": "Quarterfinal",
       "playoff_round_order": null,
       "playoff_bracket_slot": null,
-      "playoff_bowl_name": null,
+      "playoff_bowl_name": "Cotton Bowl",
       "playoff_home_seed": 3,
       "playoff_away_seed": null
     },
     {
-      "_note": "Placeholder date and bowl: quarterfinals are Dec 30 - Jan 1 and the bowl for this game is not confirmed (Georgia = Peach Bowl is reported, unconfirmed). Replace start_date (UTC) and set playoff_bowl_name once known. Opponent is CFBD's 'TBD' placeholder until the first round is played.",
+      "_note": "Bowl from Yahoo Sports/Deseret News (top seeds chose sites); kickoff from CBS Sports (ET), stored as UTC.",
       "id": 990002608,
       "season": 2026,
       "week": 1,
       "season_type": "postseason",
-      "start_date": "2027-01-01 17:00:00",
+      "start_date": "2027-01-02 01:00:00",
       "home_team": "Wake Forest",
       "home_score": null,
       "away_team": "TBD",
@@ -221,7 +221,7 @@
       "playoff_round_name": "Quarterfinal",
       "playoff_round_order": null,
       "playoff_bracket_slot": null,
-      "playoff_bowl_name": null,
+      "playoff_bowl_name": "Rose Bowl",
       "playoff_home_seed": 4,
       "playoff_away_seed": null
     }

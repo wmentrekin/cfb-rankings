@@ -27,6 +27,15 @@ SCRIPT_PATH = REPO / "scripts" / "manual_games.py"
 CFP_FILE = REPO / "database" / "manual_games" / "2026_cfp.json"
 
 
+
+# Announced Dec 6, 2026: the top seeds chose their quarterfinal bowls; kickoffs are ET, stored UTC.
+_BOWLS = {"Georgia": "Peach Bowl", "Utah": "Fiesta Bowl", "Notre Dame": "Cotton Bowl", "Wake Forest": "Rose Bowl"}
+_KICKOFFS_UTC = {
+    "BYU": "2026-12-19 01:00:00", "Tennessee": "2026-12-19 17:00:00", "Texas": "2026-12-19 20:30:00",
+    "Miami": "2026-12-20 00:30:00", "Utah": "2026-12-31 00:30:00", "Notre Dame": "2027-01-01 17:00:00",
+    "Georgia": "2027-01-01 21:00:00", "Wake Forest": "2027-01-02 01:00:00",
+}
+
 def _load_script():
     spec = importlib.util.spec_from_file_location("manual_games", SCRIPT_PATH)
     module = importlib.util.module_from_spec(spec)
@@ -107,12 +116,14 @@ def test_2026_file_is_the_announced_bracket():
                      ("Tennessee", 6, "Iowa", 11), ("Miami", 7, "Texas Tech", 10)]
     quarters = [(r["home_team"], r["playoff_home_seed"], r["away_team"], r["playoff_away_seed"])
                 for r in rows if r["playoff_round_name"] == "Quarterfinal"]
+    assert {r["home_team"]: r["start_date"] for r in rows} == _KICKOFFS_UTC
     assert quarters == [("Georgia", 1, "TBD", None), ("Utah", 2, "TBD", None),
                         ("Notre Dame", 3, "TBD", None), ("Wake Forest", 4, "TBD", None)]
     for r in rows:
         assert (r["season"], r["week"], r["season_type"], r["conference_game"]) == (2026, 1, "postseason", False)
         assert r["home_score"] is r["away_score"] is r["winner"] is r["margin"] is None
-        assert r["playoff_bracket_slot"] is None and r["playoff_bowl_name"] is None
+        assert r["playoff_bracket_slot"] is None
+        assert r["playoff_bowl_name"] == _BOWLS.get(r["home_team"])
         is_first = r["playoff_round_name"] == "First Round"
         assert r["neutral_site"] is (not is_first)
         assert r["alpha"] == (1.2 if is_first else 1.0)
@@ -188,7 +199,7 @@ def test_apply_upserts_reads_back_and_is_idempotent(_isolated_database, capsys):
     texas = stored[0]
     assert (texas["home_team"], texas["away_team"], texas["playoff_home_seed"], texas["playoff_away_seed"]) == ("Texas", "Boise State", 5, 12)
     assert texas["home_score"] is None and texas["winner"] is None and texas["neutral_site"] is False
-    assert str(texas["start_date"]) == "2026-12-19 17:00:00"
+    assert str(texas["start_date"]) == "2026-12-19 20:30:00"
     assert (texas["home_conference"], texas["away_conference"]) == ("SEC", "Pac-12")
     georgia = stored[4]
     assert (georgia["home_team"], georgia["away_team"], georgia["playoff_home_seed"]) == ("Georgia", "TBD", 1)
@@ -278,7 +289,7 @@ def test_stored_2026_cfp_rows_switch_the_playoffs_payload_to_the_actual_bracket(
     assert all(g["status"] == "scheduled" and g["winner"] is None for g in payload["games"])
     first_round = [(_side(games[s]["top"]), _side(games[s]["bottom"]), games[s]["date"]) for s in ("FR1", "FR2", "FR3", "FR4")]
     assert first_round == [
-        ((8, "BYU", None), (9, "Indiana", None), "2026-12-19"),
+        ((8, "BYU", None), (9, "Indiana", None), "2026-12-18"),  # 8 p.m. ET Friday = 01:00 UTC Sat
         ((5, "Texas", None), (12, "Boise State", None), "2026-12-19"),
         ((7, "Miami", None), (10, "Texas Tech", None), "2026-12-19"),
         ((6, "Tennessee", None), (11, "Iowa", None), "2026-12-19"),
@@ -287,10 +298,10 @@ def test_stored_2026_cfp_rows_switch_the_playoffs_payload_to_the_actual_bracket(
                 for s in ("QF1", "QF2", "QF3", "QF4")]
     unknown = {"seed": None, "team": None, "score": None}
     assert quarters == [
-        ((1, "Georgia", None), {**unknown, "from": "FR1"}, None, "2027-01-01"),
-        ((4, "Wake Forest", None), {**unknown, "from": "FR2"}, None, "2027-01-01"),
-        ((2, "Utah", None), {**unknown, "from": "FR3"}, None, "2027-01-01"),
-        ((3, "Notre Dame", None), {**unknown, "from": "FR4"}, None, "2027-01-01"),
+        ((1, "Georgia", None), {**unknown, "from": "FR1"}, "Peach Bowl", "2027-01-01"),
+        ((4, "Wake Forest", None), {**unknown, "from": "FR2"}, "Rose Bowl", "2027-01-01"),
+        ((2, "Utah", None), {**unknown, "from": "FR3"}, "Fiesta Bowl", "2026-12-30"),
+        ((3, "Notre Dame", None), {**unknown, "from": "FR4"}, "Cotton Bowl", "2027-01-01"),
     ]
     assert "TBD" not in json.dumps(payload)
     assert [r["dates_label"] for r in payload["rounds"]] == ["Dec 18-19", "Dec 30 - Jan 1", "Jan 14-15", "Jan 25"]
