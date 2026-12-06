@@ -427,8 +427,9 @@ def _is_placeholder_side(
         team, so an unseeded one there must still refuse the build);
       - the normalised name is a known placeholder ("TBD", "TBA", "To Be Determined", "Unknown",
         "N/A", or "Winner/Loser of ...");
-      - the name is not a team in `teams_meta` and no stored row carries it as its own `team`
-        (a real team always has rows of its own).
+      - the name is not a team in `teams_meta` and is not in `own_row_teams` (callers pass
+        _teams_with_own_rows: the teams that have a row of their own OUTSIDE the later CFP rounds
+        -- a real team always has one, a regular-season or first-round game).
     Safe because a real team is never named like that, and each condition independently blocks the
     cases where it might be: the first-round gate, the name list, and the no-own-rows check."""
     if not name or round_id in (None, ROUND_FIRST):
@@ -436,6 +437,26 @@ def _is_placeholder_side(
     if name.strip().lower() not in _PLACEHOLDER_NAMES and not _PLACEHOLDER_RE.match(name.strip().lower()):
         return False
     return name not in (teams_meta or {}) and name not in own_row_teams
+
+
+def _teams_with_own_rows(rows: Iterable[Dict[str, Any]], season: int) -> Set[str]:
+    """Teams that are the `team` of a row other than a CFP row after the first round.
+
+    schedule_grid emits one row per side of every stored game, so a stored quarterfinal whose
+    opponent is CFBD's "TBD" (or a hand-entered one) gives "TBD" rows of its own -- the away
+    perspective. Those later-round CFP rows therefore say nothing about whether a name is a real
+    team; a real team also has a regular-season, bowl or first-round row."""
+    teams: Set[str] = set()
+    for row in rows:
+        team = row.get("team")
+        if not team:
+            continue
+        round_name = row.get("playoff_round_name")
+        if row.get("season") == season and isinstance(round_name, str) and round_name.strip():
+            if _round_id_for(round_name) not in (None, ROUND_FIRST):
+                continue
+        teams.add(team)
+    return teams
 
 
 def _cfp_seed_map(
@@ -449,7 +470,7 @@ def _cfp_seed_map(
     problems: List[str] = []
     participants: Set[str] = set()
     rows = list(rows)
-    own_row_teams = {r.get("team") for r in rows if r.get("team")}
+    own_row_teams = _teams_with_own_rows(rows, season)
     for row in rows:
         round_name = row.get("playoff_round_name")
         if row.get("season") != season or not isinstance(round_name, str) or not round_name.strip():
@@ -530,7 +551,7 @@ def build_actual_bracket(
     cfp_rows = _cfp_game_rows(rows, season)
     if not cfp_rows:
         return None
-    own_row_teams = {r.get("team") for r in rows if r.get("team")}
+    own_row_teams = _teams_with_own_rows(rows, season)
 
     seeds, problems = _cfp_seed_map(rows, season, teams_meta)
     if problems:

@@ -155,3 +155,79 @@ def test_rerun_undo_points_at_the_scripts_undo_line():
 @pytest.mark.parametrize("name", ["db-keepalive.yml", "db-backup.yml"])
 def test_supabase_maintenance_workflows_still_present(name):
     assert (WORKFLOWS / name).is_file(), f"{name} must be kept until Supabase is removed"
+
+
+# ---------------------------------------------------------------------------
+# backfill-games.yml's manual-rows mode (scripts/manual_games.py)
+# ---------------------------------------------------------------------------
+def _run_block(step):
+    """The step's `run: |` body, dedented."""
+    lines = step.split("\n")
+    start = next(i for i, l in enumerate(lines) if l.strip() == "run: |") + 1
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    body = []
+    for line in lines[start:]:
+        if line.strip() and len(line) - len(line.lstrip()) < indent:
+            break
+        body.append(line[indent:])
+    return "\n".join(body)
+
+
+def _run_backfill_step(tmp_path, **env):
+    """Run the "Run backfill" step's shell with a fake `uv` that records its arguments."""
+    import os
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not available")
+    step = next(s for s in _steps("backfill-games.yml") if _field(s, "- name") == "Run backfill")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    calls = tmp_path / "calls.txt"
+    (fake_bin / "uv").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{calls}"\necho fake-run-ok\n')
+    (fake_bin / "uv").chmod(0o755)
+    full_env = {"PATH": f"{fake_bin}:{os.environ['PATH']}", "SEASON": "2026", "WEEK": "",
+                "SEASON_TYPE": "regular", "APPLY": "false", "MANUAL_FILE": "", "MANUAL_REMOVE": "false", **env}
+    result = subprocess.run([bash, "-e", "-c", _run_block(step)], cwd=tmp_path, env=full_env,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    return calls.read_text().strip().splitlines()
+
+
+def test_backfill_workflow_declares_the_manual_inputs():
+    src = _src("backfill-games.yml")
+    assert re.search(r"\n      manual_file:\n(        .+\n)*        type: string\n        default: ''", src)
+    assert re.search(r"\n      manual_remove:\n(        .+\n)*        type: boolean\n        default: false", src)
+    step = next(s for s in _steps("backfill-games.yml") if _field(s, "- name") == "Run backfill")
+    # dispatch inputs reach the shell only through env, never interpolated into the script
+    assert _field(step, "MANUAL_FILE") == "${{ github.event.inputs.manual_file }}"
+    assert _field(step, "MANUAL_REMOVE") == "${{ github.event.inputs.manual_remove }}"
+    assert "${{" not in _run_block(step)
+
+
+@pytest.mark.parametrize("env, expected", [
+    ({}, "run python scripts/backfill_games.py --season 2026 --season-type regular"),
+    ({"APPLY": "true", "WEEK": "16", "SEASON_TYPE": "postseason"},
+     "run python scripts/backfill_games.py --season 2026 --season-type postseason --apply --week 16"),
+    ({"MANUAL_FILE": "database/manual_games/2026_cfp.json"},
+     "run python scripts/manual_games.py --file database/manual_games/2026_cfp.json"),
+    ({"MANUAL_FILE": "database/manual_games/2026_cfp.json", "APPLY": "true"},
+     "run python scripts/manual_games.py --file database/manual_games/2026_cfp.json --apply"),
+    ({"MANUAL_FILE": "database/manual_games/2026_cfp.json", "APPLY": "true", "MANUAL_REMOVE": "true"},
+     "run python scripts/manual_games.py --file database/manual_games/2026_cfp.json --apply --remove"),
+])
+def test_backfill_workflow_runs_exactly_one_script(tmp_path, env, expected):
+    assert _run_backfill_step(tmp_path, **env) == [expected]
+
+
+def test_backfill_workflow_confirms_the_manual_markers_the_script_prints():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("manual_games", REPO / "scripts" / "manual_games.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    step = next(s for s in _steps("backfill-games.yml") if _field(s, "- name") == "Fail job unless the apply confirmed")
+    for marker in ("BACKFILL_APPLIED", module.APPLIED_MARKER, module.REMOVED_MARKER):
+        assert f'MARKER="{marker}"' in step
