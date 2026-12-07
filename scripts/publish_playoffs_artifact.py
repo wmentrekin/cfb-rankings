@@ -95,6 +95,17 @@ def _print_summary(payload: dict) -> None:
     print(f"games: {len(payload.get('games', []))}")
     print(f"first_out: {len(payload.get('first_out', []))}")
 
+    def side(s):
+        if s.get("team"):
+            return f"({s.get('seed')}) {s['team']}" + (f" {s['score']}" if s.get("score") is not None else "")
+        return f"from {s.get('from')}" if s.get("from") else "?"
+
+    for g in payload.get("games", []):
+        print(f"  {g.get('slot'):4} {g.get('status'):9} {g.get('date') or '-':10} "
+              f"{g.get('name') or '-':22} {side(g['top'])} v {side(g['bottom'])}")
+    for t in payload.get("first_out", []):
+        print(f"  out: {t.get('team')} (CFP {t.get('cfp_rank')})")
+
 
 def main() -> None:
     """Run the script; a database error anywhere ends it with DB_FAILURE and a non-zero exit."""
