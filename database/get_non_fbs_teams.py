@@ -99,8 +99,8 @@ def load_non_fbs_teams_to_db(year):
     teams_df = teams_df.where(pd.notnull(teams_df), None)
     teams_df = teams_df.rename(columns={'alternateColor': 'alternatecolor'})
 
-    # Upsert on (season, school); every other column is updated on conflict. logos is a list:
-    # Postgres stores it as text[] as before, D1 as JSON text (database/db.py).
+    # Upsert on (season, school); every other column is updated on conflict. logos is a list,
+    # stored as JSON text (database/db.py).
     db.upsert("non_fbs_teams", teams_df, ["season", "school"])
 
     print(f"Non-FBS teams for year {year} loaded into DB (upsert completed): {total} stored.")

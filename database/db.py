@@ -1,20 +1,16 @@
 """The database seam: every read and write of the pipeline's database goes through here.
 
-Which database is used is decided in one place, ``get_backend()``, from the ``DB_BACKEND``
-environment variable:
+The database is Cloudflare D1, reached over its REST ``/raw`` endpoint (database/d1_client.py)
+and configured by ``CF_ACCOUNT_ID``, ``CF_D1_DATABASE_ID`` and ``CF_D1_API_TOKEN`` (read after
+``load_dotenv()``). ``get_backend()`` builds that backend on first use. The schema lives in
+database/schema/d1.sql.
 
-* ``postgres`` (the default): Supabase Postgres, reached exactly as before this module existed
-  (``postgresql+psycopg2://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}?sslmode=require``
-  after ``load_dotenv()``, ``pd.read_sql_query`` for reads, SQLAlchemy ``postgresql.insert(...)
-  .on_conflict_do_update`` for upserts). No value conversion: callers see what they always saw.
-* ``d1``: Cloudflare D1 over its REST ``/raw`` endpoint (database/d1_client.py), configured by
-  ``CF_ACCOUNT_ID``, ``CF_D1_DATABASE_ID`` and ``CF_D1_API_TOKEN``.
-
-``LocalSQLiteBackend`` is a third backend for tests: an in-process sqlite3 database loaded with
+``LocalSQLiteBackend`` is a second backend for tests: an in-process sqlite3 database loaded with
 database/schema/d1.sql. It sends every parameter and result through ``json.dumps``/``json.loads``
 in the same ``/raw`` response shape the D1 backend parses (and serializes whole-number floats
 the way D1's JavaScript runtime does, as ``3`` not ``3.0``), so tests exercise the real
-conversion code. Tests install one with ``set_backend(LocalSQLiteBackend())``.
+conversion code. ``bind_numbers_as_real=True`` also binds every number parameter as a float,
+as D1 does. Tests install one with ``set_backend(LocalSQLiteBackend())``.
 
 Public API (methods on every backend; the module-level functions of the same name call
 ``get_backend()``)::
@@ -27,43 +23,46 @@ Public API (methods on every backend; the module-level functions of the same nam
     usage() -> dict                                               # requests, retries, rows_read, rows_written
 
 Parameters: write ``:name`` placeholders with a dict, or ``?`` placeholders with a list/tuple.
-Both work on every backend (D1 only accepts positional binding, so ``:name`` is rewritten to
-``?N`` there, and ``?`` is rewritten to ``:pN`` for SQLAlchemy). Placeholders inside quoted
-strings and comments are left alone. Write SQL that runs on both SQLite and Postgres; the
-backend does not translate dialects.
+D1 only accepts positional binding, so ``:name`` is rewritten to ``?N``. Placeholders inside
+quoted strings and comments are left alone. The SQL is SQLite's dialect.
 
 ``rows`` for upsert/replace_rows is a DataFrame or a list of dicts with identical keys.
 
-Value conversion (D1 and local only):
+Value conversion:
 
 * Reads coerce by OUTPUT COLUMN NAME (``READ_COERCIONS``): ``start_date`` -> naive-UTC
   datetime64; ``neutral_site``, ``conference_game``, ``grass``, ``dome`` -> bool (NULL stays
-  None, giving an object column, as Postgres does); ``logos``, ``alternatenames`` -> list (NULL
-  stays None, ``'[]'`` stays ``[]``); ``rating``, ``alpha``, ``latitude``, ``longitude``,
-  ``elevation`` -> float. So alias a computed column to one of these names only if it has that
-  type. An empty result keeps its columns and is left uncoerced (object columns, as
-  ``pd.read_sql_query`` gives for an empty Postgres result).
+  None, giving an object column); ``logos``, ``alternatenames`` -> list (NULL stays None,
+  ``'[]'`` stays ``[]``); ``rating``, ``alpha``, ``latitude``, ``longitude``, ``elevation`` ->
+  float. So alias a computed column to one of these names only if it has that type. An empty
+  result keeps its columns and is left uncoerced (object columns).
 * Writes (``to_db_value``): numpy/pandas scalars -> plain Python; NaN/NaT/pd.NA/None -> NULL;
   bool -> 0/1; list/tuple/ndarray -> JSON text; datetimes -> 'YYYY-MM-DD HH:MM:SS' in naive UTC
   (tz-aware values converted to UTC first). Any value written to a ``start_date`` column must end
   up in exactly that format (strings are parsed), or ValueError is raised before sending.
+* Numbers bound to TEXT columns are sent as text. D1 binds every JSON number parameter as a
+  REAL, so an int written into a TEXT-affinity column (``teams.zip``,
+  ``games.playoff_bracket_slot``) would be stored as ``'30332.0'``. upsert and replace_rows
+  convert a number in a TEXT-affinity column to its text form first (``30332`` and ``30332.0``
+  both become ``'30332'``, ``1.5`` becomes ``'1.5'``). execute does the same for parameters it
+  can tie to a column of the statement's table: an UPDATE/INSERT/DELETE whose parameters appear
+  as ``col = ?`` / ``col = :name`` (any comparison operator) or in an ``INSERT INTO t (cols)
+  VALUES (...)`` list. Column types come from database/schema/d1.sql (parsed once per process)
+  for the tables it declares, and from ``PRAGMA table_info`` -- once per table per backend
+  instance, only when a number is about to be bound -- for any other table. INTEGER and REAL
+  columns are never touched.
 
 Retries: reads are always retried on transient errors (a SELECT is safe to repeat). Writes are
 retried only when the caller says the call is idempotent (``idempotent=True``, the default for
 upsert and replace_rows). replace_rows is retried as a whole unit -- the DELETE and every insert
 again -- never one request in the middle of it.
 
-Errors: every backend raises ``DatabaseSchemaError`` for a missing table or column (on Postgres
-that is any SQLAlchemy CompileError, ProgrammingError or NoSuchTableError, which is what main.py
-treated as a schema mismatch before, and an upsert column the table does not have),
+Errors: every backend raises ``DatabaseSchemaError`` for a missing table or column,
 ``DatabaseQuotaError`` for an exhausted D1 plan limit, and ``DatabaseTransientError``/
-``DatabaseError`` otherwise (on Postgres: SQLAlchemy OperationalError -> DatabaseTransientError,
-any other DBAPIError -> DatabaseError; Postgres is never retried). Errors raised before the
-database is reached -- ValueError for bad parameters or values, ImportError for a missing driver
--- are not mapped. Every exception that escapes a backend
-method is also appended to a module-level failure log (``record_failure``/``failures``), so an
-entry point can print a DB_FAILURE marker at the end of a run even if a caller swallowed the
-exception.
+``DatabaseError`` otherwise. Errors raised before the database is reached -- ValueError for bad
+parameters or values -- are not mapped. Every exception that escapes a backend method is also
+appended to a module-level failure log (``record_failure``/``failures``), so an entry point can
+print a DB_FAILURE marker at the end of a run even if a caller swallowed the exception.
 """
 
 from __future__ import annotations
@@ -94,12 +93,12 @@ from database.d1_client import (
 )
 
 __all__ = [
-    "Backend", "PostgresBackend", "D1Backend", "LocalSQLiteBackend", "LocalSQLiteClient",
+    "Backend", "D1Backend", "LocalSQLiteBackend", "LocalSQLiteClient",
     "DatabaseError", "DatabaseSchemaError", "DatabaseQuotaError", "DatabaseTransientError",
     "get_backend", "set_backend", "reset_backend",
     "read_df", "execute", "upsert", "replace_rows", "check_columns", "usage",
     "record_failure", "failures", "clear_failures",
-    "to_db_value", "frame_from_raw", "READ_COERCIONS", "SCHEMA_PATH", "DB_FAILURE_MARKER",
+    "to_db_value", "number_as_text", "column_affinity", "schema_text_columns", "frame_from_raw", "READ_COERCIONS", "SCHEMA_PATH", "DB_FAILURE_MARKER",
 ]
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema" / "d1.sql"
@@ -253,33 +252,135 @@ def _positional(sql: str, params: Any) -> tuple[str, list]:
     return out_sql, [to_db_value(v) for v in values]
 
 
-def _sqlalchemy_named(sql: str, params: Any) -> tuple[str, dict]:
-    """For Postgres: SQL for sqlalchemy.text() with ``:name`` placeholders and a dict."""
-    escape = lambda lit: lit.replace(":", "\\:")  # noqa: E731 - literal colons are not binds
-    if params is None or isinstance(params, Mapping):
-        params = dict(params or {})
-        return _rewrite_sql(sql, lambda name: f":{name}", lambda: "?", escape), params
-    values = list(params)
+def _ident(name: str) -> str:
+    if not isinstance(name, str) or not _IDENT_RE.match(name):
+        raise ValueError(f"not a plain SQL identifier: {name!r}")
+    return f'"{name}"'
+
+
+# --------------------------------------------------------------------------------------------
+# Numbers bound to TEXT columns
+# --------------------------------------------------------------------------------------------
+
+
+def column_affinity(declared_type: Optional[str]) -> str:
+    """SQLite's type affinity for a declared column type (sqlite.org/datatype3.html, 3.1)."""
+    d = (declared_type or "").upper()
+    if "INT" in d:
+        return "INTEGER"
+    if "CHAR" in d or "CLOB" in d or "TEXT" in d:
+        return "TEXT"
+    if "BLOB" in d or not d:
+        return "BLOB"
+    if "REAL" in d or "FLOA" in d or "DOUB" in d:
+        return "REAL"
+    return "NUMERIC"
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def number_as_text(value: Any) -> Any:
+    """A number's text form for a TEXT column: 30332 and 30332.0 -> '30332', 1.5 -> '1.5'.
+
+    Anything that is not an int or float (already converted by to_db_value) is returned as is.
+    """
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if _is_number(value):
+        return str(value)
+    return value
+
+
+_SCHEMA_TEXT_COLUMNS: Optional[dict[str, frozenset[str]]] = None
+
+
+def schema_text_columns() -> dict[str, frozenset[str]]:
+    """{table: its TEXT-affinity columns} for every table in database/schema/d1.sql.
+
+    Read once per process by loading the file into a scratch in-memory SQLite database and
+    asking it (PRAGMA table_info), so SQLite itself applies the affinity rules."""
+    global _SCHEMA_TEXT_COLUMNS
+    if _SCHEMA_TEXT_COLUMNS is None:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(SCHEMA_PATH.read_text())
+            tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+            _SCHEMA_TEXT_COLUMNS = {
+                t: frozenset(r[1] for r in conn.execute(f"PRAGMA table_info({_ident(t)})")
+                             if column_affinity(r[2]) == "TEXT")
+                for t in tables
+            }
+        finally:
+            conn.close()
+    return _SCHEMA_TEXT_COLUMNS
+
+
+_TAG = "\x00"
+_TAGGED_RE = re.compile(r"\x00([NQ])([^\x00]*)\x00")
+_WRITE_TABLE_RE = re.compile(
+    r"^\s*(?:UPDATE(?:\s+OR\s+\w+)?|(?:INSERT(?:\s+OR\s+\w+)?|REPLACE)\s+INTO|DELETE\s+FROM)"
+    r"\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?",
+    re.I,
+)
+_COMPARISON_RE = re.compile(
+    r"\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*(?:==|=|!=|<>|<=|>=|<|>|\bIS\s+NOT\b|\bIS\b)\s*"
+    r"\x00([NQ])([^\x00]*)\x00",
+    re.I,
+)
+_INSERT_COLUMNS_RE = re.compile(
+    r"\bINTO\s+\"?[A-Za-z_][A-Za-z0-9_]*\"?\s*\(([^()]*)\)\s*VALUES\b", re.I)
+_TUPLE_RE = re.compile(r"\(([^()]*)\)")
+
+
+def _param_columns(sql: str, params: Any, table: Optional[str] = None
+                   ) -> tuple[Optional[str], dict[Any, str]]:
+    """Which column each parameter of ``sql`` is bound against, where that is plain to see.
+
+    Returns ``(table, {key: column})`` -- key is the dict key for ``:name`` parameters or the
+    list index for ``?`` -- for an UPDATE, INSERT, REPLACE or DELETE statement (or, with
+    ``table`` given, any SQL fragment such as a WHERE clause). A parameter counts when it is
+    compared with a column (``col = ?``, ``col <> :x`` ...) or sits in an
+    ``INSERT INTO t (cols) VALUES (...)`` tuple. Anything else is left out, never guessed: in
+    particular ``? = col``, ``col IN (?, ...)``, ``LIKE ?`` and a column wrapped in a function
+    (``substr(zip, 1, 3) = ?``) are not mapped, so a number there is still bound as REAL.
+    """
     count = 0
 
     def qmark() -> str:
         nonlocal count
         count += 1
-        return f":p{count}"
+        return f"{_TAG}Q{count - 1}{_TAG}"
 
-    def named(name: str) -> str:
-        raise ValueError(f"named placeholder :{name} needs a dict of parameters")
+    try:
+        tagged = _rewrite_sql(sql, lambda name: f"{_TAG}N{name}{_TAG}", qmark)
+    except ValueError:
+        return None, {}  # _positional raises the same error with the full message
+    if table is None:
+        m = _WRITE_TABLE_RE.match(tagged)
+        if not m:
+            return None, {}
+        table = m.group(1)
 
-    out_sql = _rewrite_sql(sql, named, qmark, escape)
-    if count != len(values):
-        raise ValueError(f"SQL has {count} ? placeholders but {len(values)} parameters were given")
-    return out_sql, {f"p{k + 1}": v for k, v in enumerate(values)}
+    def key(kind: str, raw: str) -> Any:
+        return raw if kind == "N" else int(raw)
 
-
-def _ident(name: str) -> str:
-    if not isinstance(name, str) or not _IDENT_RE.match(name):
-        raise ValueError(f"not a plain SQL identifier: {name!r}")
-    return f'"{name}"'
+    mapping: dict[Any, str] = {}
+    for m in _COMPARISON_RE.finditer(tagged):
+        mapping.setdefault(key(m.group(2), m.group(3)), m.group(1))
+    m = _INSERT_COLUMNS_RE.search(tagged)
+    if m:
+        columns = [c.strip().strip('"') for c in m.group(1).split(",")]
+        for tup in _TUPLE_RE.finditer(tagged, m.end()):
+            items = [i.strip() for i in tup.group(1).split(",")]
+            if len(items) != len(columns):
+                continue
+            for column, item in zip(columns, items):
+                t = _TAGGED_RE.fullmatch(item)
+                if t:
+                    mapping.setdefault(key(t.group(1), t.group(2)), column)
+    return table, mapping
 
 
 # --------------------------------------------------------------------------------------------
@@ -487,6 +588,61 @@ class _SQLiteFamilyBackend(Backend):
         self._sleep = sleep
         self.unit_attempts = unit_attempts
         self.unit_backoff = unit_backoff
+        # Tables not in d1.sql -> their TEXT-affinity columns, from PRAGMA (see _text_columns).
+        self._text_cols: dict[str, frozenset[str]] = {}
+
+    # -- numbers bound to TEXT columns ---------------------------------------------------------
+
+    def _text_columns(self, table: str) -> frozenset[str]:
+        """The TEXT-affinity columns of ``table``.
+
+        Tables declared in database/schema/d1.sql (every table the pipeline writes) come from
+        that file, parsed once per process, so no request is spent on them. Any other table is
+        looked up with PRAGMA table_info, once per backend instance."""
+        known = schema_text_columns()
+        if table in known:
+            return known[table]
+        if table not in self._text_cols:
+            result = self.client.query(f"PRAGMA table_info({_ident(table)})", [], idempotent=True)
+            cols = result["columns"]
+            name_idx = cols.index("name") if "name" in cols else 1
+            type_idx = cols.index("type") if "type" in cols else 2
+            if not result["rows"]:
+                return frozenset()  # no such table (yet): not cached, the write itself will say
+            self._text_cols[table] = frozenset(
+                r[name_idx] for r in result["rows"] if column_affinity(r[type_idx]) == "TEXT")
+        return self._text_cols[table]
+
+    def _text_safe_params(self, sql: str, params: Any, table: Optional[str] = None) -> Any:
+        """``params`` with every number that ``sql`` binds to a TEXT column turned into text.
+
+        D1 binds each JSON number as a REAL, so 30332 sent to a TEXT column is stored as
+        '30332.0'. Only parameters _param_columns can tie to a column are changed; the schema
+        is only read when one of them is a number."""
+        if params is None or isinstance(params, (str, bytes)) or len(params) == 0:
+            return params
+        table, mapping = _param_columns(sql, params, table)
+        if not table or not mapping:
+            return params
+        named = isinstance(params, Mapping)
+        out: Any = dict(params) if named else list(params)
+
+        def converted(k: Any) -> Any:
+            if named and k not in out or not named and not (isinstance(k, int) and k < len(out)):
+                return None
+            try:
+                return to_db_value(out[k])
+            except (TypeError, ValueError):
+                return None  # _positional raises it properly
+
+        numeric = {k: col for k, col in mapping.items() if _is_number(converted(k))}
+        if not numeric:
+            return params
+        text_cols = self._text_columns(table)
+        for k, col in numeric.items():
+            if col in text_cols:
+                out[k] = number_as_text(converted(k))
+        return out
 
     @_recorded
     def read_df(self, sql: str, params: Any = None) -> pd.DataFrame:
@@ -496,7 +652,7 @@ class _SQLiteFamilyBackend(Backend):
 
     @_recorded
     def execute(self, sql: str, params: Any = None, idempotent: bool = False) -> int:
-        sql2, values = _positional(sql, params)
+        sql2, values = _positional(sql, self._text_safe_params(sql, params))
         result = self.client.query(sql2, values, idempotent=idempotent)
         return int(result["meta"].get("changes") or 0)
 
@@ -522,12 +678,18 @@ class _SQLiteFamilyBackend(Backend):
                 tail = f" ON CONFLICT ({target}) DO NOTHING"
         per_statement = MAX_PARAMS_PER_STATEMENT // len(columns)
         placeholder = "(" + ", ".join("?" for _ in columns) + ")"
+        converted = [[to_db_value(v, c) for c, v in zip(columns, row)] for row in values]
+        if any(_is_number(v) for row in converted for v in row):
+            text_idx = [i for i, c in enumerate(columns) if c in self._text_columns(table)]
+            for row in converted:
+                for i in text_idx:
+                    row[i] = number_as_text(row[i])
         statements = []
-        for start in range(0, len(values), per_statement):
-            chunk = values[start:start + per_statement]
+        for start in range(0, len(converted), per_statement):
+            chunk = converted[start:start + per_statement]
             params: list[Any] = []
             for row in chunk:
-                params.extend(to_db_value(v, c) for c, v in zip(columns, row))
+                params.extend(row)
             sql = (f"INSERT INTO {_ident(table)} ({col_sql}) VALUES "
                    + ", ".join(placeholder for _ in chunk) + tail)
             statements.append({"sql": sql, "params": params})
@@ -549,7 +711,7 @@ class _SQLiteFamilyBackend(Backend):
     def replace_rows(self, table: str, where_sql: str, where_params: Any, rows: Any,
                      idempotent: bool = True) -> int:
         columns, values = _normalize_rows(rows)
-        where2, where_values = _positional(where_sql, where_params)
+        where2, where_values = _positional(where_sql, self._text_safe_params(where_sql, where_params, table))
         statements = [{"sql": f"DELETE FROM {_ident(table)} WHERE {where2}", "params": where_values}]
         statements += self._insert_statements(table, columns, values, None)
         attempts = self.unit_attempts if idempotent else 1
@@ -582,7 +744,7 @@ class D1Backend(_SQLiteFamilyBackend):
             env = {k: os.getenv(k) for k in ("CF_ACCOUNT_ID", "CF_D1_DATABASE_ID", "CF_D1_API_TOKEN")}
             missing = [k for k, v in env.items() if not v]
             if missing:
-                raise DatabaseError(f"DB_BACKEND=d1 needs environment variables: {', '.join(missing)}")
+                raise DatabaseError(f"the D1 backend needs environment variables: {', '.join(missing)}")
             client = D1Client(env["CF_ACCOUNT_ID"], env["CF_D1_DATABASE_ID"], env["CF_D1_API_TOKEN"])
         super().__init__(client, **kwargs)
 
@@ -610,9 +772,14 @@ class LocalSQLiteClient:
     A batch runs in one transaction (all-or-nothing); D1's REST batch atomicity is unverified.
     meta.rows_read is the number of rows returned and meta.rows_written the rows changed --
     approximations of D1's counters, which also count scanned rows and index writes.
+
+    ``bind_numbers_as_real=True`` binds every number parameter as a float, which is what D1
+    does with a JSON number (so 30332 bound into a TEXT column is stored as '30332.0').
     """
 
-    def __init__(self, path: str = ":memory:", schema_sql: Optional[str] = None):
+    def __init__(self, path: str = ":memory:", schema_sql: Optional[str] = None, *,
+                 bind_numbers_as_real: bool = False):
+        self.bind_numbers_as_real = bind_numbers_as_real
         self.conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         if schema_sql:
             self.conn.executescript(schema_sql)
@@ -633,6 +800,8 @@ class LocalSQLiteClient:
         statements = body["batch"] if "batch" in body else [body]
         for st in statements:
             validate_statement(st["sql"], st["params"])
+            if self.bind_numbers_as_real:
+                st["params"] = [float(v) if _is_number(v) else v for v in st["params"]]
         self.usage["requests"] += 1
         out = []
         try:
@@ -667,9 +836,10 @@ class LocalSQLiteBackend(_SQLiteFamilyBackend):
     name = "local"
 
     def __init__(self, path: str = ":memory:", *, load_schema: bool = True,
-                 schema_path: Path | str = SCHEMA_PATH, **kwargs):
+                 schema_path: Path | str = SCHEMA_PATH, bind_numbers_as_real: bool = False,
+                 **kwargs):
         schema = Path(schema_path).read_text() if load_schema else None
-        client = LocalSQLiteClient(path, schema)
+        client = LocalSQLiteClient(path, schema, bind_numbers_as_real=bind_numbers_as_real)
         self._conn = client.conn
         super().__init__(client, **kwargs)
 
@@ -682,167 +852,6 @@ class LocalSQLiteBackend(_SQLiteFamilyBackend):
         self._conn.close()
 
 
-def postgres_url() -> str:
-    """Today's connection string, built after load_dotenv() exactly as every call site did."""
-    return (
-        f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
-        f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-        "?sslmode=require"
-    )
-
-
-def _schema_errors() -> tuple:
-    from sqlalchemy.exc import CompileError, NoSuchTableError, ProgrammingError  # type: ignore
-    return (CompileError, ProgrammingError, NoSuchTableError)
-
-
-def _pg_mapped(method: Callable) -> Callable:
-    """Turn the SQLAlchemy errors main.py treated as a schema mismatch into DatabaseSchemaError,
-    OperationalError (connection lost, timeout) into DatabaseTransientError and any other DBAPI
-    error into DatabaseError."""
-    def wrapper(*args, **kwargs):
-        from sqlalchemy.exc import DBAPIError, OperationalError  # type: ignore
-        try:
-            return method(*args, **kwargs)
-        except DatabaseError:
-            raise
-        except _schema_errors() as exc:  # before DBAPIError: ProgrammingError is one
-            raise DatabaseSchemaError(f"{type(exc).__name__}: {exc}") from exc
-        except OperationalError as exc:
-            raise DatabaseTransientError(f"{type(exc).__name__}: {exc}") from exc
-        except DBAPIError as exc:
-            raise DatabaseError(f"{type(exc).__name__}: {exc}") from exc
-
-    wrapper.__name__ = method.__name__
-    wrapper.__doc__ = method.__doc__
-    return wrapper
-
-
-class PostgresBackend(Backend):
-    """Supabase Postgres through SQLAlchemy + psycopg2, behaving exactly as the old call sites."""
-
-    name = "postgres"
-
-    def __init__(self, url: Optional[str] = None, engine: Any = None):
-        self._url = url
-        self._engine = engine
-        self._usage = {"requests": 0, "retries": 0, "rows_read": 0, "rows_written": 0}
-
-    @property
-    def engine(self):
-        if self._engine is None:
-            from sqlalchemy import create_engine  # type: ignore
-            from sqlalchemy.pool import NullPool  # type: ignore
-            if self._url is None:
-                from dotenv import load_dotenv  # type: ignore
-                load_dotenv()
-                self._url = postgres_url()
-            # NullPool: every call opens and closes its own connection, as every call site did
-            # before (create_engine + dispose per call). A pooled connection held across a long
-            # model solve could be dropped by Supabase's pooler and fail the next query.
-            self._engine = create_engine(self._url, poolclass=NullPool)
-        return self._engine
-
-    @_recorded
-    @_pg_mapped
-    def read_df(self, sql: str, params: Any = None) -> pd.DataFrame:
-        self._usage["requests"] += 1
-        if params is None:
-            df = pd.read_sql_query(sql, self.engine)
-        else:
-            from sqlalchemy import text  # type: ignore
-            sql2, bind = _sqlalchemy_named(sql, params)
-            df = pd.read_sql_query(text(sql2), self.engine, params=bind)
-        self._usage["rows_read"] += len(df)
-        return df
-
-    @_recorded
-    @_pg_mapped
-    def execute(self, sql: str, params: Any = None, idempotent: bool = False) -> int:
-        from sqlalchemy import text  # type: ignore
-        sql2, bind = _sqlalchemy_named(sql, params)
-        self._usage["requests"] += 1
-        with self.engine.begin() as conn:
-            result = conn.execute(text(sql2), bind)
-            count = max(int(result.rowcount or 0), 0)
-        self._usage["rows_written"] += count
-        return count
-
-    def _table(self, table: str):
-        from sqlalchemy import MetaData, Table  # type: ignore
-        _ident(table)
-        return Table(table, MetaData(), autoload_with=self.engine)
-
-    @_recorded
-    @_pg_mapped
-    def upsert(self, table: str, rows: Any, conflict_cols: Sequence[str], idempotent: bool = True) -> int:
-        from sqlalchemy.dialects.postgresql import insert  # type: ignore
-        conflict_cols = list(conflict_cols)
-        if isinstance(rows, pd.DataFrame):
-            frame = rows.where(pd.notnull(rows), None)
-            columns = list(frame.columns)
-            records = [row.to_dict() for _, row in frame.iterrows()]
-        else:
-            columns, values = _normalize_rows(rows)
-            records = [dict(zip(columns, v)) for v in values]
-        if not records:
-            return 0
-        tbl = self._table(table)
-        _missing_columns_error(table, [c.name for c in tbl.columns], columns)
-        self._usage["requests"] += 1
-        with self.engine.begin() as conn:
-            for record in records:
-                stmt = insert(tbl).values(**record)
-                update = {c: getattr(stmt.excluded, c) for c in columns if c not in conflict_cols}
-                if update:
-                    stmt = stmt.on_conflict_do_update(index_elements=conflict_cols, set_=update)
-                else:
-                    stmt = stmt.on_conflict_do_nothing(index_elements=conflict_cols)
-                conn.execute(stmt)
-        self._usage["rows_written"] += len(records)
-        return len(records)
-
-    @_recorded
-    @_pg_mapped
-    def replace_rows(self, table: str, where_sql: str, where_params: Any, rows: Any,
-                     idempotent: bool = True) -> int:
-        from sqlalchemy import text  # type: ignore
-        if isinstance(rows, pd.DataFrame):
-            frame = rows.astype(object).where(pd.notnull(rows), None)
-            records = frame.to_dict("records")
-        else:
-            columns, values = _normalize_rows(rows)
-            records = [dict(zip(columns, v)) for v in values]
-        tbl = self._table(table)
-        where2, bind = _sqlalchemy_named(where_sql, where_params)
-        self._usage["requests"] += 1
-        with self.engine.begin() as conn:
-            deleted = conn.execute(text(f"DELETE FROM {_ident(table)} WHERE {where2}"), bind)
-            if records:
-                conn.execute(tbl.insert(), records)
-        self._usage["rows_written"] += max(int(deleted.rowcount or 0), 0) + len(records)
-        return len(records)
-
-    @_recorded
-    @_pg_mapped
-    def check_columns(self, table: str, columns: Iterable[str]) -> None:
-        df = self.read_df.__wrapped__(  # type: ignore[attr-defined]
-            self,
-            "SELECT column_name FROM information_schema.columns "
-            "WHERE table_schema = current_schema() AND table_name = :t",
-            {"t": table},
-        )
-        _missing_columns_error(table, df["column_name"].tolist() if len(df) else [], list(columns))
-
-    def usage(self) -> dict:
-        return {"backend": self.name, **self._usage}
-
-    def close(self) -> None:
-        if self._engine is not None:
-            self._engine.dispose()
-            self._engine = None
-
-
 # --------------------------------------------------------------------------------------------
 # Selection
 # --------------------------------------------------------------------------------------------
@@ -851,32 +860,24 @@ _BACKEND: Optional[Backend] = None
 
 
 def sort_rows(df: pd.DataFrame, by: Sequence[str]) -> pd.DataFrame:
-    """Rows sorted by `by` in plain code-point order, the same on every backend.
+    """Rows sorted by `by` in plain code-point order (e.g. "BYU" before "Ball State").
 
-    SQL ORDER BY on a text column is not portable: Supabase Postgres sorts with the
-    en_US.UTF-8 collation (case- and punctuation-insensitive, e.g. "BYU" after "Buffalo")
-    while SQLite/D1 sorts by binary order ("BYU" before "Ball State"). Measured on 2026
-    teams: 23 of 138 schools land in different positions. Reads whose row order reaches
-    the model or a published payload call this after read_df so both backends feed the
-    same order. Stable sort, index reset."""
+    Reads whose row order reaches the model or a published payload call this after read_df,
+    so that order is fixed in code rather than left to the SQL's ORDER BY collation (the
+    pre-D1 database sorted text case-insensitively, which put 23 of 138 schools in different
+    positions). Stable sort, index reset."""
     if df.empty:
         return df.reset_index(drop=True)
     return df.sort_values(list(by), kind="mergesort").reset_index(drop=True)
 
 
 def get_backend() -> Backend:
-    """The process-wide backend, built on first use from DB_BACKEND (postgres|d1)."""
+    """The process-wide backend: Cloudflare D1, built on first use from the CF_* variables."""
     global _BACKEND
     if _BACKEND is None:
         from dotenv import load_dotenv  # type: ignore
         load_dotenv()
-        choice = (os.getenv("DB_BACKEND") or "postgres").strip().lower()
-        if choice == "postgres":
-            _BACKEND = PostgresBackend()
-        elif choice == "d1":
-            _BACKEND = D1Backend()
-        else:
-            raise DatabaseError(f"DB_BACKEND must be 'postgres' or 'd1', got {choice!r}")
+        _BACKEND = D1Backend()
     return _BACKEND
 
 
@@ -887,7 +888,7 @@ def set_backend(backend: Optional[Backend]) -> None:
 
 
 def reset_backend() -> None:
-    """Close and forget the current backend so the next get_backend() re-reads DB_BACKEND."""
+    """Close and forget the current backend so the next get_backend() builds a fresh one."""
     global _BACKEND
     if _BACKEND is not None:
         _BACKEND.close()

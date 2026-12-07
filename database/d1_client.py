@@ -3,7 +3,7 @@
 Why ``/raw`` and not ``/query``: ``/raw`` returns each result as ``{"columns": [...], "rows":
 [[...], ...]}``, so an empty result still carries its column names (``/query`` returns a list of
 row objects, which loses them). database/db.py relies on that to give callers an empty DataFrame
-with the right columns, exactly as Postgres does.
+with the right columns.
 
 Request shapes sent (POST, JSON, ``Authorization: Bearer <token>``)::
 
@@ -23,9 +23,10 @@ One ``result`` entry per statement. On failure ``success`` is false and ``errors
 UNVERIFIED (no Cloudflare access from where this was written): the ``batch`` body on ``/raw``,
 that params may be JSON numbers and null rather than only strings, the exact error-message texts
 in ``QUOTA_ERROR_PATTERNS``, whether a REST batch is all-or-nothing, and the meta key names
-beyond ``rows_read``/``rows_written``/``changes``. scripts/migrate_to_d1.py's probe (T4) is where
-these get measured. Every parse is defensive so a shape surprise fails loudly rather than
-silently.
+beyond ``rows_read``/``rows_written``/``changes``. Every parse is defensive so a shape surprise
+fails loudly rather than silently. Seen on real D1 since: JSON number params are accepted but
+every one binds as a REAL (so an int sent to a TEXT column is stored as '42.0'; database/db.py
+sends those as text).
 
 Limits enforced before sending (``validate_statement``), from D1's documented limits:
 at most 100 bound parameters per statement, statement text under 100,000 bytes, and every bound

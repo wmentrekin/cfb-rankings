@@ -65,7 +65,7 @@ def load_teams_to_db(year, week=None):
 
     Upserts on the primary key (id, season), so re-running a season is safe: a repeat updates
     the stored rows instead of failing on a duplicate key (it used to be a pandas to_sql append).
-    alternatenames and logos are lists (Postgres text[], D1 JSON text; see database/db.py).
+    alternatenames and logos are lists, stored as JSON text (see database/db.py).
     Args:
         year (int): Year of the season
         week (int, optional): Week number. Defaults to None.

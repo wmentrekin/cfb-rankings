@@ -1,5 +1,5 @@
-"""database/schema/d1.sql: loads into SQLite, matches the live Postgres column lists, and the
-views behave like their Postgres originals (migrations 0001, 0003, 0006)."""
+"""database/schema/d1.sql: loads into SQLite, keeps the production column lists, and the views
+behave as designed (rankings_games, schedule_grid)."""
 
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -9,7 +9,8 @@ import pytest
 
 SCHEMA = Path(__file__).resolve().parent.parent / "database" / "schema" / "d1.sql"
 
-# Column order of the live Supabase tables and views (snapshot 2026-12-01).
+# Column order of the production tables and views (snapshot 2026-12-01). SELECT * callers rely
+# on it, so a change here is deliberate.
 GAMES_COLUMNS = [
     "id", "season", "week", "season_type", "start_date", "home_team", "home_score", "away_team",
     "away_score", "margin", "winner", "alpha", "neutral_site", "conference_game", "venue",
@@ -28,7 +29,7 @@ NON_FBS_COLUMNS = [
     "alternatecolor", "logos",
 ]
 RATINGS_COLUMNS = ["team", "rating", "wins", "losses", "ties", "season", "week"]
-# rankings_games was SELECT * before 0002 added notes/playoff_*, and Postgres froze that list.
+# rankings_games predates notes/playoff_* and has always had exactly the first 18 columns.
 RANKINGS_GAMES_COLUMNS = GAMES_COLUMNS[:18]
 SCHEDULE_GRID_COLUMNS = [
     "game_id", "season", "week", "season_type", "team", "opponent", "conference", "home_away",
@@ -83,7 +84,7 @@ def test_schema_avoids_statements_d1_rejects():
     ("rankings_games", RANKINGS_GAMES_COLUMNS),
     ("schedule_grid", SCHEDULE_GRID_COLUMNS),
 ])
-def test_column_lists_match_postgres(conn, relation, expected):
+def test_column_lists_match_production(conn, relation, expected):
     assert _columns(conn, relation) == expected
 
 

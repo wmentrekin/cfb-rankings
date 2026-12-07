@@ -289,8 +289,8 @@ def _display_conference_name(raw_conference: Optional[str]) -> str:
 # make-up game landing alone on/after what would be championship weekend is
 # an edge case, not the common path.
 #
-# VERIFIED against live 2024, 2025 and 2026 data (Supabase project
-# oyqgmbgwohlnrxodvilt): every real title game is still identified for both
+# VERIFIED against live 2024, 2025 and 2026 data (the production database):
+# every real title game is still identified for both
 # completed seasons, 2024's two-team Pac-12 remnant correctly identifies nothing,
 # and 2026 identifies nothing for every conference.
 #
@@ -1010,7 +1010,7 @@ def _team_seed_from_row(row: Dict[str, Any]) -> Optional[int]:
     """This team's CFP seed, from a schedule_grid CFP row it appears in.
 
     Reads schedule_grid's team_seed directly rather than picking between
-    playoff_home_seed/playoff_away_seed on home_away. Migration 0006 flips the seed in the view,
+    playoff_home_seed/playoff_away_seed on home_away. The view flips the seed (database/schema/d1.sql),
     the same way it already flips team_score/opp_score and conference -- re-deriving "which side
     am I?" here would duplicate, in Python, the one thing that view exists to do once.
 
@@ -1271,7 +1271,7 @@ def _non_fbs_roster(non_fbs_logos: Optional[Dict[str, Any]]) -> Optional[frozens
     already read for logos. database/get_non_fbs_teams.py filters on CFBD's own `classification`
     field, so membership here is a positive assertion that a school is not FBS -- which is why it
     is sound where "this name is absent from teams.school" is not (see
-    database/migrations/0003_schedule_grid_view.sql, which investigated and rejected that proxy).
+    the schedule_grid notes in database/schema/d1.sql: that proxy was investigated and rejected).
 
     An EMPTY mapping returns None, not frozenset(), and the difference is load-bearing:
     total_wins_capped reads None as "roster unavailable, decline the step" and an empty set as
@@ -2228,12 +2228,12 @@ def _fetch_non_fbs_logos(backend, season: int) -> Dict[str, Any]:
     (database/get_non_fbs_teams.py) populates it every run, and until this existed nothing
     read it, so an FCS opponent still rendered as plain text in the grid despite the data
     being present. Kept as its own query rather than a UNION into _fetch_teams_meta for the
-    reason migration 0004 spells out at length -- teams_meta's key set IS the FBS universe for
+    reason database/schema/d1.sql gives for non_fbs_teams -- teams_meta's key set IS the FBS universe for
     four different consumers, and this table must never merge into it.
 
     Returns:
         Dict[school -> logos]: empty dict if the table has no rows for `season` (a season
-        ingested before migration 0004, say), which degrades to the previous text-name
+        ingested before non_fbs_teams existed, say), which degrades to the previous text-name
         rendering rather than raising.
     """
     df = db.sort_rows(

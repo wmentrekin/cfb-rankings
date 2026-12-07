@@ -46,19 +46,17 @@ It does not ask the site to rebuild; the workflow that runs it does.
 
 UNDO
 ----
-The script no longer copies `ratings` to a backup table first (that was Postgres-only SQL).
-  D1 (DB_BACKEND=d1): restore the database with D1 Time Travel to the UTC timestamp --apply
-     prints just before its first write, e.g.
-         wrangler d1 time-travel restore cfb-rankings --timestamp=<that timestamp>
-     A Time Travel restore rewinds the WHOLE database, not just `ratings`: every write made
-     after that moment -- including any weekly run that landed in between -- is reverted too,
-     and has to be redone (re-run those weeks) after the restore.
-  Postgres (until the D1 cutover): restore the `ratings` rows from the latest database backup.
-Either way the R2 files then need republishing from a checkout of the old model.
+Restore the database with D1 Time Travel to the UTC timestamp --apply prints just before its
+first write (Time Travel reaches back 7 days), e.g.
+    wrangler d1 time-travel restore cfb-rankings --timestamp=<that timestamp>
+A Time Travel restore rewinds the WHOLE database, not just `ratings`: every write made after
+that moment -- including any weekly run that landed in between -- is reverted too, and has to
+be redone (re-run those weeks) after the restore. The R2 files then need republishing from a
+checkout of the old model.
 
 CREDENTIALS REQUIRED
 --------------------
-  default:   the database settings for DB_BACKEND (DB_* for Postgres, CF_* for D1); reads only.
+  default:   CF_ACCOUNT_ID / CF_D1_DATABASE_ID / CF_D1_API_TOKEN (D1); reads only.
   --apply:   the same, plus R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY /
              R2_BUCKET_NAME.
 
@@ -187,7 +185,7 @@ def print_undo_point(now: datetime = None) -> str:
     """On D1, print the moment to restore to if this run must be undone; return it (or "").
 
     Taken immediately before the first write, so a Time Travel restore to it puts back every
-    week exactly as it was. Postgres has no equivalent here (see UNDO in the module docstring).
+    week exactly as it was. The local test backend has no Time Travel, so it prints nothing.
     """
     if db.get_backend().name != "d1":
         return ""

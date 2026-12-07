@@ -1,16 +1,24 @@
 name: Weekly Rankings - Auto Update
 
-# DATABASE BACKEND: every step that touches the database reads DB_BACKEND from the repository
-# variable of that name (Settings > Secrets and variables > Actions > Variables). Unset means
-# `postgres` (Supabase, via the DB_* secrets); it is set to `d1` at the Cloudflare D1 cutover,
-# after which the CF_ACCOUNT_ID / CF_D1_DATABASE_ID / CF_D1_API_TOKEN secrets are used. Both
-# sets of secrets are passed so the flip (and a rollback) is a variable change, not a code
-# change; the D1 API token itself is only passed while DB_BACKEND is d1. The other database
-# workflows read the same variable.
+# DATABASE: Cloudflare D1, reached over its REST API by database/db.py with the CF_ACCOUNT_ID,
+# CF_D1_DATABASE_ID and CF_D1_API_TOKEN secrets, which every step that touches the database
+# receives (here and in the other database workflows). D1's Free plan has hard daily limits
+# (100k rows written, 5M rows read, reset at 00:00 UTC); hitting one fails the run with
+# DB_FAILURE. The weekly D1 export (d1-backup.yml) runs mid-week, away from this schedule.
 
 on:
   schedule:
-    # Every Sunday at 07:00 UTC = 03:00 ET, ALL YEAR. Do not switch this off after the
+    # Every Sunday at 06:23 UTC = 01:23 ET, ALL YEAR, plus a BACKUP firing at 13:41 UTC.
+    #
+    # WHY TWO LINES, AND WHY NOT ON THE HOUR: GitHub runs scheduled workflows best-effort. A
+    # cron line only queues the run; GitHub can start it hours late under load (the 07:00 slot
+    # started at 15:55 and 16:01 UTC on Nov 29 and Dec 6, 2026) or drop it. Load peaks at the
+    # top of the hour, so both lines sit on odd minutes, and the second catches a dropped or
+    # badly delayed first. The run is idempotent, so two firings on the same day are safe: in
+    # season the second re-rates the same week to the same result; after the season it only
+    # refreshes the Season Grid and bracket. The gate below lists both as weekly schedules.
+    #
+    # Do not switch these off after the season. Do not switch this off after the
     # season: the run works out for itself what there is to do (season_end.py). In season it
     # rates and publishes the week. After conference championship week it stops computing
     # rankings and only brings in bowl and playoff results for the Season Grid and the bracket.
@@ -22,7 +30,8 @@ on:
     # were removed once the delayed run had shipped. Prefer that shape again -- a dated one-off
     # plus a gate that self-disarms -- over moving this line, and delete both afterwards, since
     # a bare `cron: '0 7 8 9 *'` recurs every year.
-    - cron: '0 7 * * 0'
+    - cron: '23 6 * * 0'
+    - cron: '41 13 * * 0'
     # DATED ONE-OFFS for the 2026 playoff field (selection day is Sunday Dec 6, 2026; the
     # regular Sunday run above fires before the bracket is announced). These re-run the
     # pipeline on the Monday and Tuesday after, so the postseason ingest picks up the real
@@ -31,8 +40,8 @@ on:
     # late; the run is idempotent. A bare dated cron recurs EVERY year, so the `gate` job
     # below only lets these fire in 2026. Delete both lines and the gate's year check once
     # the 2026 bracket has shipped.
-    - cron: '0 9 7 12 *'
-    - cron: '0 9 8 12 *'
+    - cron: '17 9 7 12 *'
+    - cron: '17 9 8 12 *'
   workflow_dispatch:
     inputs:
       week:
@@ -58,7 +67,9 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
         run: |
           RUN=true
-          if [ "$EVENT_NAME" = "schedule" ] && [ "$SCHEDULE" != "0 7 * * 0" ]; then
+          # The two weekly Sunday schedules; anything else is a dated one-off.
+          WEEKLY="23 6 * * 0|41 13 * * 0"
+          if [ "$EVENT_NAME" = "schedule" ] && ! printf '%s\n' "$WEEKLY" | tr '|' '\n' | grep -qxF "$SCHEDULE"; then
             if [ "$(date -u +%Y)" != "2026" ]; then
               RUN=false
               echo "Dated one-off schedule '$SCHEDULE' is expired (not 2026); skipping."
@@ -91,15 +102,9 @@ jobs:
       - name: Run weekly model (production)
         env:
           API_KEY: ${{secrets.CFBD_API_KEY}}
-          DB_HOST: ${{ secrets.DB_HOST }}
-          DB_NAME: ${{ secrets.DB_NAME }}
-          DB_USER: ${{ secrets.DB_USER }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-          DB_PORT: ${{ secrets.DB_PORT }}
-          DB_BACKEND: ${{ vars.DB_BACKEND || 'postgres' }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
-          CF_D1_API_TOKEN: ${{ vars.DB_BACKEND == 'd1' && secrets.CF_D1_API_TOKEN || '' }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -185,7 +190,7 @@ jobs:
             grep "SEASON_END_CHECK_FAILED" output.log
             failed=1
           fi
-          # Any database error -- Supabase or D1, retried and still failing, or not retryable --
+          # Any database error -- D1, retried and still failing, or not retryable --
           # ends main.py with a DB_FAILURE line (database/db_failures.py) and a non-zero exit
           # that `|| true` hides. Like INGEST_FAILURE it does not hold back the deploy hook
           # above; it only turns the job red.

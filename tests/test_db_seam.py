@@ -229,25 +229,8 @@ def test_statement_limits_enforced_before_sending():
 # Backend selection
 # ---------------------------------------------------------------------------------------------
 
-def test_get_backend_defaults_to_postgres_without_connecting(monkeypatch):
-    monkeypatch.delenv("DB_BACKEND", raising=False)
+def test_get_backend_builds_d1_from_cf_env(monkeypatch):
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
-    db.set_backend(None)
-    backend = db.get_backend()
-    assert isinstance(backend, db.PostgresBackend)
-    assert backend._engine is None  # lazily built: nothing connects until a query runs
-    assert db.get_backend() is backend
-
-
-def test_postgres_url_is_unchanged(monkeypatch):
-    for k, v in {"DB_USER": "u", "DB_PASSWORD": "p", "DB_HOST": "h", "DB_PORT": "5432", "DB_NAME": "n"}.items():
-        monkeypatch.setenv(k, v)
-    assert db.postgres_url() == "postgresql+psycopg2://u:p@h:5432/n?sslmode=require"
-
-
-def test_get_backend_d1_reads_cf_env(monkeypatch):
-    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
-    monkeypatch.setenv("DB_BACKEND", "d1")
     monkeypatch.setenv("CF_ACCOUNT_ID", "acct")
     monkeypatch.setenv("CF_D1_DATABASE_ID", "dbid")
     monkeypatch.setenv("CF_D1_API_TOKEN", "tok")
@@ -259,7 +242,6 @@ def test_get_backend_d1_reads_cf_env(monkeypatch):
 
 def test_get_backend_d1_missing_env_names_variables_only(monkeypatch):
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
-    monkeypatch.setenv("DB_BACKEND", "d1")
     for k in ("CF_ACCOUNT_ID", "CF_D1_DATABASE_ID", "CF_D1_API_TOKEN"):
         monkeypatch.delenv(k, raising=False)
     db.set_backend(None)
@@ -267,12 +249,16 @@ def test_get_backend_d1_missing_env_names_variables_only(monkeypatch):
         db.get_backend()
 
 
-def test_get_backend_rejects_unknown(monkeypatch):
+def test_get_backend_ignores_a_leftover_db_backend_variable(monkeypatch):
+    # The old Postgres/D1 switch is gone: whatever DB_BACKEND says, the backend is D1.
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
-    monkeypatch.setenv("DB_BACKEND", "mysql")
+    monkeypatch.setenv("DB_BACKEND", "postgres")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acct")
+    monkeypatch.setenv("CF_D1_DATABASE_ID", "dbid")
+    monkeypatch.setenv("CF_D1_API_TOKEN", "tok")
     db.set_backend(None)
-    with pytest.raises(DatabaseError, match="DB_BACKEND"):
-        db.get_backend()
+    assert isinstance(db.get_backend(), db.D1Backend)
+    assert not hasattr(db, "PostgresBackend") and not hasattr(db, "postgres_url")
 
 
 def test_module_functions_use_installed_backend(local):
@@ -301,12 +287,6 @@ def test_qmark_params_count_checked():
         db._positional("SELECT ?, ?", [1])
     with pytest.raises(ValueError, match="missing"):
         db._positional("SELECT :a", {})
-
-
-def test_postgres_param_rewrite_keeps_casts_and_escapes_literal_colons():
-    sql, bind = db._sqlalchemy_named("SELECT 'home'::text, '12:30' WHERE a = ? AND b = ?", [1, 2])
-    assert sql == "SELECT 'home'::text, '12\\:30' WHERE a = :p1 AND b = :p2"
-    assert bind == {"p1": 1, "p2": 2}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -713,100 +693,11 @@ def test_local_enforces_d1_limits(local):
 
 
 # ---------------------------------------------------------------------------------------------
-# PostgresBackend (SQLAlchemy behaviour, exercised without Postgres)
+# sort_rows
 # ---------------------------------------------------------------------------------------------
 
-@pytest.fixture
-def sa_sqlite_backend():
-    from sqlalchemy import create_engine
-    from sqlalchemy.pool import StaticPool
-    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
-    with engine.begin() as conn:
-        conn.exec_driver_sql("CREATE TABLE ratings (team TEXT, rating REAL, wins INTEGER, losses INTEGER, "
-                             "ties INTEGER, season INTEGER, week INTEGER, PRIMARY KEY (team, season, week))")
-    backend = db.PostgresBackend(engine=engine)
-    yield backend
-    backend.close()
-
-
-def test_postgres_read_without_params_is_plain_read_sql(sa_sqlite_backend, monkeypatch):
-    seen = {}
-    real = pd.read_sql_query
-
-    def spy(sql, con, **kwargs):
-        seen["sql"], seen["kwargs"] = sql, kwargs
-        return real(sql, con, **kwargs)
-
-    monkeypatch.setattr(pd, "read_sql_query", spy)
-    sa_sqlite_backend.read_df("SELECT * FROM ratings WHERE season = 2025;")
-    assert seen == {"sql": "SELECT * FROM ratings WHERE season = 2025;", "kwargs": {}}
-
-
-def test_postgres_params_execute_and_replace_rows(sa_sqlite_backend):
-    b = sa_sqlite_backend
-    assert b.execute("INSERT INTO ratings (team, rating, season, week) VALUES (:t, :r, :s, :w)",
-                     {"t": "A", "r": 1.5, "s": 2025, "w": 1}) == 1
-    assert b.read_df("SELECT team FROM ratings WHERE season = ? AND week = ?", [2025, 1])["team"].tolist() == ["A"]
-    rows = _ratings(3)
-    rows.loc[0, "rating"] = np.nan
-    assert b.replace_rows("ratings", "season = :s AND week = :w", {"s": 2025, "w": 1}, rows) == 3
-    df = b.read_df("SELECT team, rating FROM ratings ORDER BY team")
-    assert df["team"].tolist() == ["T000", "T001", "T002"] and pd.isna(df["rating"].iloc[0])
-    assert b.usage()["backend"] == "postgres"
-
-
-def test_postgres_sqlalchemy_errors_become_schema_errors(sa_sqlite_backend):
-    from sqlalchemy.exc import ProgrammingError
-
-    def boom(*a, **k):
-        raise ProgrammingError("SELECT", {}, Exception('relation "ratings_test" does not exist'))
-
-    sa_sqlite_backend._table = boom
-    with pytest.raises(DatabaseSchemaError, match="does not exist"):
-        sa_sqlite_backend.upsert("ratings_test", [{"team": "A"}], ["team"])
-    assert len(db.failures()) == 1
-
-
-def test_postgres_upsert_builds_on_conflict_statements(sa_sqlite_backend, monkeypatch):
-    from sqlalchemy import Column, Float, Integer, MetaData, String, Table
-    from sqlalchemy.dialects import postgresql
-
-    table = Table("ratings", MetaData(), Column("team", String), Column("rating", Float),
-                  Column("season", Integer), Column("week", Integer))
-    executed = []
-
-    class Conn:
-        def execute(self, stmt):
-            executed.append(str(stmt.compile(dialect=postgresql.dialect())))
-
-    class Begin:
-        def __enter__(self):
-            return Conn()
-
-        def __exit__(self, *exc):
-            return False
-
-    class Engine:
-        def begin(self):
-            return Begin()
-
-        def dispose(self):
-            pass
-
-    b = sa_sqlite_backend
-    b._engine = Engine()
-    b._table = lambda name: table
-    frame = pd.DataFrame({"team": ["A", "B"], "rating": [1.0, np.nan], "season": 2025, "week": 1})
-    assert b.upsert("ratings", frame, ["team", "season", "week"]) == 2
-    assert len(executed) == 2
-    assert "ON CONFLICT (team, season, week) DO UPDATE SET rating = excluded.rating" in executed[0]
-    executed.clear()
-    b.upsert("ratings", [{"team": "A", "season": 2025, "week": 1}], ["team", "season", "week"])
-    assert "ON CONFLICT (team, season, week) DO NOTHING" in executed[0]
-
-
 def test_sort_rows_is_code_point_order_whatever_the_backend_returned():
-    # Supabase's en_US.UTF-8 collation returns this order; SQLite's binary order differs.
+    # A case-insensitive collation returns this order; SQLite's binary order differs.
     # sort_rows must give one answer for both.
     collated = pd.DataFrame({"school": ["Ball State", "Boise State", "BYU", "Liberty", "LSU", "San José State", "SMU"],
                              "n": range(7)})
@@ -823,120 +714,144 @@ def test_sort_rows_empty_frame_keeps_columns():
 
 
 # ---------------------------------------------------------------------------------------------
-# PostgresBackend SQL compiles under the real psycopg2 dialect (no database reached)
+# Numbers bound to TEXT columns (D1 binds every JSON number as REAL)
 # ---------------------------------------------------------------------------------------------
 
-def _compile_for_psycopg2(sql, params):
-    from sqlalchemy import text
-    from sqlalchemy.dialects.postgresql import psycopg2
-
-    sql2, bind = db._sqlalchemy_named(sql, params)
-    compiled = text(sql2).bindparams(**bind).compile(dialect=psycopg2.dialect())
-    assert set(compiled.params) == set(bind), (sql, compiled.params, bind)
-    for name in bind:
-        assert f"%({name})s" in str(compiled), (sql, str(compiled))
-    return str(compiled)
+@pytest.fixture
+def real_binding():
+    backend = db.LocalSQLiteBackend(bind_numbers_as_real=True)
+    yield backend
+    backend.close()
 
 
-class _RecordingBackend(db.LocalSQLiteBackend):
-    def __init__(self):
-        super().__init__()
-        self.seen = []
-
-    def read_df(self, sql, params=None):
-        self.seen.append((sql, params))
-        return super().read_df(sql, params)
+def _typed(backend, sql):
+    return backend.connection.execute(sql).fetchall()
 
 
-def _call_site_sql():
-    """The parameterised SQL the pipeline's read call sites send, captured on an empty database."""
-    import main as pipeline_main
-    import season_end
-    from artifacts import playoffs, rankings, schedule
-    from model import process_data
-
-    rec = _RecordingBackend()
-    calls = [
-        lambda: process_data.get_games_by_year_week(2026, 3),
-        lambda: process_data.get_games_by_year_week(2026),
-        lambda: process_data.get_fbs_teams_by_year(2026),
-        lambda: season_end.read_season_state(2026),
-        lambda: rankings.get_ratings_with_conference(rec, 2026, 3),
-        lambda: rankings.previous_week_with_data(rec, 2026, 3),
-        lambda: schedule._fetch_schedule_grid_rows(rec, 2026),
-        lambda: schedule._fetch_teams_meta(rec, 2026),
-        lambda: schedule._fetch_non_fbs_logos(rec, 2026),
-        lambda: schedule._fetch_team_ranks(rec, 2026),
-        lambda: playoffs._fetch_ratings_week(rec, 2026),
-        lambda: pipeline_main.teams_exist_for_year(2026),
-        lambda: pipeline_main.non_fbs_logo_coverage_is_complete(2026),
-        lambda: pipeline_main.regular_week_has_games(2026, 3),
-    ]
-    previous = db._BACKEND
-    db.set_backend(rec)
-    try:
-        for call in calls:
-            try:
-                call()
-            except Exception:  # noqa: BLE001 - an empty database may stop a caller early; SQL already seen
-                pass
-    finally:
-        db.set_backend(previous)
-        rec.close()
-        db.clear_failures()
-    return rec.seen
+def test_real_binding_mimic_reproduces_the_d1_bug_without_the_guard(real_binding):
+    # Straight through the client, bypassing the seam's guard: this is what D1 did.
+    real_binding.client.query("INSERT INTO games (id, playoff_bracket_slot) VALUES (?, ?)", [1, 30332])
+    assert _typed(real_binding, "SELECT playoff_bracket_slot FROM games") == [("30332.0",)]
+    # And without the mimic, SQLite's own integer binding does not show it.
+    plain = db.LocalSQLiteBackend()
+    plain.client.query("INSERT INTO games (id, playoff_bracket_slot) VALUES (?, ?)", [1, 30332])
+    assert _typed(plain, "SELECT playoff_bracket_slot FROM games") == [("30332",)]
+    plain.close()
 
 
-def test_postgres_check_columns_query_compiles_for_psycopg2(sa_sqlite_backend, monkeypatch):
-    seen = {}
-
-    def spy(self, sql, params=None):
-        seen["sql"], seen["params"] = sql, params
-        return pd.DataFrame({"column_name": ["team", "rating"]})
-
-    monkeypatch.setattr(db.PostgresBackend.read_df, "__wrapped__", spy.__get__(None, db.PostgresBackend),
-                        raising=False)
-    sa_sqlite_backend.check_columns("ratings", ["team", "rating"])
-    compiled = _compile_for_psycopg2(seen["sql"], seen["params"])
-    assert "information_schema.columns" in compiled and "%(t)s" in compiled
-
-
-def test_call_site_sql_compiles_for_psycopg2():
-    seen = _call_site_sql()
-    with_params = [(sql, params) for sql, params in seen if params]
-    assert len(with_params) >= 12, [s for s, _ in seen]
-    for sql, params in with_params:
-        _compile_for_psycopg2(sql, params)
-    # Positional ? params (backfill_games) and literal colons / casts.
-    _compile_for_psycopg2("SELECT id FROM games WHERE id IN (?, ?, ?) ORDER BY id", [1, 2, 3])
-    compiled = _compile_for_psycopg2(
-        "SELECT '12:30'::text AS t FROM games WHERE season = :season AND season_type = 'regular'", {"season": 1})
-    assert "'12:30'::text" in compiled
+@pytest.mark.parametrize("value", [30332, np.int64(30332), 30332.0, np.float64(30332.0)])
+def test_upsert_sends_numbers_for_text_columns_as_text(real_binding, value):
+    row = {"id": 5, "season": 2026, "school": "X", "zip": value, "capacity": 50000,
+           "latitude": 33.5, "elevation": 300.0, "stadium_id": np.int64(7), "grass": True}
+    real_binding.upsert("teams", [row], ["id", "season"])
+    assert _typed(real_binding,
+                  "SELECT zip, typeof(zip), capacity, typeof(capacity), latitude, typeof(latitude), "
+                  "elevation, typeof(elevation), stadium_id, typeof(stadium_id), grass FROM teams") == [
+        ("30332", "text", 50000, "integer", 33.5, "real", 300.0, "real", 7, "integer", 1)]
+    # Read back through the seam: still a string.
+    assert real_binding.read_df("SELECT zip FROM teams")["zip"].tolist() == ["30332"]
 
 
-def test_postgres_driver_errors_map_to_database_errors(sa_sqlite_backend):
-    from sqlalchemy.exc import IntegrityError, OperationalError
-
-    def raiser(exc):
-        def boom(*a, **k):
-            raise exc
-        return boom
-
-    b = sa_sqlite_backend
-    b._table = raiser(OperationalError("SELECT 1", {}, Exception("server closed the connection")))
-    with pytest.raises(db.DatabaseTransientError, match="server closed"):
-        b.upsert("ratings", [{"team": "A"}], ["team"])
-    b._table = raiser(IntegrityError("INSERT", {}, Exception("duplicate key")))
-    with pytest.raises(db.DatabaseError, match="duplicate key") as info:
-        b.upsert("ratings", [{"team": "A"}], ["team"])
-    assert type(info.value) is db.DatabaseError
-    assert len(db.failures()) == 2
+def test_upsert_dataframe_with_nullable_ints_in_a_text_column(real_binding):
+    frame = pd.DataFrame({"id": [1, 2, 3], "season": 2026, "week": 16, "season_type": "postseason",
+                          "playoff_bracket_slot": pd.array([4, None, 12], dtype="Int64"),
+                          "playoff_round_order": pd.array([1, None, 2], dtype="Int64"),
+                          "notes": ["a", None, "c"]})
+    real_binding.upsert("games", frame, ["id"])
+    assert _typed(real_binding, "SELECT id, playoff_bracket_slot, typeof(playoff_bracket_slot), "
+                                "playoff_round_order, typeof(playoff_round_order) FROM games ORDER BY id") == [
+        (1, "4", "text", 1, "integer"), (2, None, "null", None, "null"), (3, "12", "text", 2, "integer")]
 
 
-def test_postgres_upsert_unknown_column_is_a_schema_error(sa_sqlite_backend):
-    from sqlalchemy import Column, Integer, MetaData, String, Table
+def test_non_integral_float_keeps_its_fraction_and_strings_pass_through(real_binding):
+    real_binding.upsert("teams", [{"id": 1, "season": 2026, "zip": 1.5, "state": "GA"},
+                                  {"id": 2, "season": 2026, "zip": "02134", "state": "MA"}], ["id", "season"])
+    assert _typed(real_binding, "SELECT zip FROM teams ORDER BY id") == [("1.5",), ("02134",)]
 
-    table = Table("ratings", MetaData(), Column("team", String), Column("season", Integer))
-    sa_sqlite_backend._table = lambda name: table
-    with pytest.raises(DatabaseSchemaError, match="no column named bogus"):
-        sa_sqlite_backend.upsert("ratings", [{"team": "A", "season": 1, "bogus": 2}], ["team", "season"])
+
+def test_replace_rows_sends_numbers_for_text_columns_as_text(real_binding):
+    rows = [{"id": 9, "season": 2026, "week": 16, "playoff_bracket_slot": 3}]
+    real_binding.replace_rows("games", "season = ? AND week = ?", [2026, 16], rows)
+    real_binding.replace_rows("games", "season = ? AND week = ?", [2026, 16], rows)
+    assert _typed(real_binding, "SELECT id, playoff_bracket_slot, week, typeof(week) FROM games") == [
+        (9, "3", 16, "integer")]
+
+
+def test_replace_rows_where_clause_on_a_text_column_matches(real_binding):
+    real_binding.upsert("teams", [{"id": 1, "season": 2026, "zip": "30332"}], ["id", "season"])
+    real_binding.replace_rows("teams", "zip = :z", {"z": 30332}, [])
+    assert _typed(real_binding, "SELECT COUNT(*) FROM teams") == [(0,)]
+
+
+def test_execute_update_and_insert_send_numbers_for_text_columns_as_text(real_binding):
+    real_binding.execute("INSERT INTO games (id, playoff_bracket_slot, season) VALUES (?, ?, ?)",
+                         [1, 8, 2026])
+    real_binding.execute("INSERT INTO teams (id, season, zip) VALUES (:id, :season, :zip)",
+                         {"id": 1, "season": 2026, "zip": np.int64(30332)})
+    real_binding.execute('UPDATE games SET "playoff_bracket_slot" = :s, week = :w WHERE id = :id',
+                         {"s": 7, "w": 3, "id": 1})
+    assert _typed(real_binding, "SELECT playoff_bracket_slot, week, typeof(week), season, typeof(season) "
+                                "FROM games") == [("7", 3, "integer", 2026, "integer")]
+    assert _typed(real_binding, "SELECT zip, typeof(zip) FROM teams") == [("30332", "text")]
+    # A comparison against a TEXT column in a DELETE matches the stored text.
+    assert real_binding.execute("DELETE FROM teams WHERE zip = ?", [30332]) == 1
+
+
+def test_execute_leaves_params_it_cannot_tie_to_a_column_alone(real_binding):
+    real_binding.execute("INSERT INTO games (id, season) VALUES (1, 2026)")
+    # `notes || ?` is an expression, not a column binding: left as the number it was.
+    real_binding.execute("UPDATE games SET notes = 'x' || ? WHERE id = ?", [5, 1])
+    assert _typed(real_binding, "SELECT notes FROM games") == [("x5.0",)]
+
+
+def test_schema_tables_cost_no_lookup(real_binding):
+    assert db.schema_text_columns()["teams"] >= {"zip", "school", "logos", "alternatenames"}
+    assert "playoff_bracket_slot" in db.schema_text_columns()["games"]
+    assert not db.schema_text_columns()["games"] & {"id", "season", "playoff_round_order", "alpha"}
+    before = real_binding.usage()["requests"]
+    real_binding.upsert("teams", [{"id": 1, "season": 2026, "zip": 30332}], ["id", "season"])
+    real_binding.execute("UPDATE games SET playoff_bracket_slot = ? WHERE id = ?", [1, 1])
+    assert real_binding.usage()["requests"] - before == 2  # the two writes, no PRAGMA
+
+
+def test_other_tables_are_looked_up_once_and_only_for_numbers(real_binding):
+    real_binding.connection.execute("CREATE TABLE extra (k TEXT PRIMARY KEY, label VARCHAR(8), n INTEGER)")
+    before = real_binding.usage()["requests"]
+    real_binding.execute("INSERT INTO extra (k, label, n) VALUES (?, ?, ?)", ["a", "x", 1])
+    real_binding.upsert("extra", [{"k": "b", "label": "y", "n": 2}], ["k"])
+    real_binding.upsert("extra", [{"k": "c", "label": 42, "n": 3}], ["k"])
+    # 3 writes + 1 PRAGMA (on the first number), cached for the rest.
+    assert real_binding.usage()["requests"] - before == 4
+    assert _typed(real_binding, "SELECT k, label, n, typeof(n) FROM extra ORDER BY k") == [
+        ("a", "x", 1, "integer"), ("b", "y", 2, "integer"), ("c", "42", 3, "integer")]
+    before = real_binding.usage()["requests"]
+    real_binding.execute("UPDATE extra SET label = :s WHERE k = :k", {"s": "z", "k": "a"})
+    assert real_binding.usage()["requests"] - before == 1  # only strings: no lookup
+
+
+def test_param_columns_maps_comparisons_and_insert_values():
+    table, mapping = db._param_columns(
+        "UPDATE games SET a = ?, b = 'k = ?' WHERE c <> ? AND d IS NOT ? -- e = ?", [1, 2, 3])
+    assert table == "games" and mapping == {0: "a", 1: "c", 2: "d"}
+    table, mapping = db._param_columns(
+        'INSERT OR REPLACE INTO "teams" (id, "zip") VALUES (:i, :z) ON CONFLICT (id) DO NOTHING',
+        {"i": 1, "z": 2})
+    assert table == "teams" and mapping == {"i": "id", "z": "zip"}
+    assert db._param_columns("SELECT * FROM teams WHERE zip = ?", [1]) == (None, {})
+    assert db._param_columns("zip = ? AND season = ?", [1, 2], table="teams") == (
+        "teams", {0: "zip", 1: "season"})
+
+
+@pytest.mark.parametrize("decl, affinity", [
+    ("TEXT", "TEXT"), ("VARCHAR(10)", "TEXT"), ("INTEGER", "INTEGER"), ("BIGINT", "INTEGER"),
+    ("REAL", "REAL"), ("DOUBLE PRECISION", "REAL"), ("", "BLOB"), ("NUMERIC", "NUMERIC"),
+])
+def test_column_affinity(decl, affinity):
+    assert db.column_affinity(decl) == affinity
+
+
+@pytest.mark.parametrize("value, text", [(30332, "30332"), (30332.0, "30332"), (1.5, "1.5"),
+                                         (-2, "-2"), ("x", "x"), (None, None)])
+def test_number_as_text(value, text):
+    assert db.number_as_text(value) == text
+

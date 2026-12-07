@@ -469,6 +469,39 @@ def test_tbd_quarterfinal_opponent_before_the_first_round_is_played_still_builds
     assert qf1["bottom"] == {"seed": None, "team": None, "score": None, "from": "FR1"}
 
 
+def _with_tbd_perspective(rows):
+    """Quarterfinal bye rows with a "TBD" opponent PLUS the row schedule_grid emits for the TBD
+    side itself (team="TBD", the away perspective) -- what stored rows read back as."""
+    out = []
+    for row in rows:
+        if row["playoff_round_name"] == "Quarterfinal":
+            row = dict(row, opponent="TBD")
+            out.append(row)
+            out.append(dict(row, team="TBD", opponent=row["team"], team_seed=None, opp_seed=row["team_seed"],
+                            home_away="away", conference=None))
+        else:
+            out.append(row)
+    return out
+
+
+def test_tbd_with_its_own_view_rows_still_builds_actual_2026():
+    payload = _payload_2026(_with_tbd_perspective(_selection_day_rows()))
+    assert payload["kind"] == "actual" and [t["seed"] for t in payload["teams"]] == list(range(1, 13))
+    assert "TBD" not in {t["team"] for t in payload["teams"]}
+    qf1 = _games_by_slot(payload)["QF1"]
+    assert _side_tuple(qf1["top"]) == (1, "Indiana", None)
+    assert qf1["bottom"] == {"seed": None, "team": None, "score": None, "from": "FR1"}
+
+
+def test_a_tbd_named_team_with_a_regular_season_row_is_still_a_team(caplog):
+    rows = _with_tbd_perspective(_selection_day_rows())
+    rows.append(dict(rows[0], game_id=99, playoff_round_name=None, season_type="regular", team="TBD",
+                     opponent="Oregon", team_seed=None, opp_seed=None))
+    with caplog.at_level("WARNING", logger="cfb_lp"):
+        assert _payload_2026(rows)["kind"] == "projected"
+    assert "TBD has no seed" in caplog.text
+
+
 def test_tbd_is_not_an_unknown_side_when_it_is_a_real_team_or_in_the_first_round(caplog):
     # a first-round "TBD" with no seed is a genuine unseeded participant: refuse / stay projected
     rows = _rows()

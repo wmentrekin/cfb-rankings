@@ -16,6 +16,14 @@ name: Backfill Games
 #
 # This does NOT republish any artifact. After a successful apply, run
 # "Publish Season Schedule Artifact" for the same season to regenerate the Season Grid.
+#
+# MANUAL ROWS: with `manual_file` set (a path in the repo, e.g.
+# database/manual_games/2026_cfp.json) the job runs scripts/manual_games.py on that file INSTEAD
+# of the CFBD backfill -- hand-entered rows for games CFBD has not listed yet (the 2026 CFP
+# bracket after Selection Day). `apply` writes them; `manual_remove` (with `apply`) deletes
+# exactly the file's ids once CFBD lists the real games. `season`, `week` and `season_type` are
+# ignored in that mode (season still names the uploaded log). It lives in this workflow because
+# workflow_dispatch only offers workflows that already exist on the default branch.
 
 on:
   workflow_dispatch:
@@ -33,6 +41,15 @@ on:
         default: regular
       apply:
         description: 'Actually write to the games table (unchecked = dry run, writes nothing)'
+        type: boolean
+        default: false
+      manual_file:
+        description: 'Instead of the CFBD backfill, load this JSON of hand-entered games rows (e.g. database/manual_games/2026_cfp.json). Blank = normal backfill.'
+        required: false
+        type: string
+        default: ''
+      manual_remove:
+        description: 'With manual_file: delete the file''s ids instead of upserting them (still needs apply to write)'
         type: boolean
         default: false
 
@@ -66,15 +83,9 @@ jobs:
       - name: Run backfill
         env:
           API_KEY: ${{ secrets.CFBD_API_KEY }}
-          DB_HOST: ${{ secrets.DB_HOST }}
-          DB_NAME: ${{ secrets.DB_NAME }}
-          DB_USER: ${{ secrets.DB_USER }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-          DB_PORT: ${{ secrets.DB_PORT }}
-          DB_BACKEND: ${{ vars.DB_BACKEND || 'postgres' }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
-          CF_D1_API_TOKEN: ${{ vars.DB_BACKEND == 'd1' && secrets.CF_D1_API_TOKEN || '' }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           # Dispatch inputs reach the shell as environment variables, never interpolated into
           # the script body -- `${{ }}` is substituted before bash sees the line, so an input
           # like `2025"; curl ...` would run as its own command.
@@ -82,7 +93,23 @@ jobs:
           WEEK: ${{ github.event.inputs.week }}
           SEASON_TYPE: ${{ github.event.inputs.season_type }}
           APPLY: ${{ github.event.inputs.apply }}
+          MANUAL_FILE: ${{ github.event.inputs.manual_file }}
+          MANUAL_REMOVE: ${{ github.event.inputs.manual_remove }}
         run: |
+          if [ -n "$MANUAL_FILE" ]; then
+            MANUAL_ARGS=""
+            if [ "$APPLY" = "true" ]; then
+              MANUAL_ARGS="--apply"
+            fi
+            if [ "$MANUAL_REMOVE" = "true" ]; then
+              MANUAL_ARGS="$MANUAL_ARGS --remove"
+            fi
+            uv run python scripts/manual_games.py \
+              --file "$MANUAL_FILE" \
+              $MANUAL_ARGS > output.log 2>&1 || { status=$?; tail -n 200 output.log; exit $status; }
+            tail -n 200 output.log
+            exit 0
+          fi
           EXTRA_ARGS=""
           if [ "$APPLY" = "true" ]; then
             EXTRA_ARGS="--apply"
@@ -96,11 +123,11 @@ jobs:
           uv run python scripts/backfill_games.py \
             --season "$SEASON" \
             --season-type "$SEASON_TYPE" \
-            $EXTRA_ARGS > output.log 2>&1
+            $EXTRA_ARGS > output.log 2>&1 || { status=$?; tail -n 200 output.log; exit $status; }
           tail -n 200 output.log
 
       - name: Fail job on database failure
-        # The script exits non-zero on any database error (Supabase or D1), which already fails
+        # The script exits non-zero on any database error (D1), which already fails
         # the step above -- but that step stops before its `tail`, so the reason is only in the
         # uploaded log. This step runs even then and puts the DB_FAILURE line (the same token
         # weekly-update.yml greps for) on the run page, and also fails the job should a
@@ -119,12 +146,22 @@ jobs:
         # Only meaningful on a real apply -- skipped entirely on a dry run, where the marker
         # is never expected. Same marker idiom as publish-schedule-artifact.yml.
         if: github.event.inputs.apply == 'true'
+        env:
+          MANUAL_FILE: ${{ github.event.inputs.manual_file }}
+          MANUAL_REMOVE: ${{ github.event.inputs.manual_remove }}
         run: |
-          if ! grep -q "BACKFILL_APPLIED" output.log; then
-            echo "::error::No confirmation that the backfill wrote anything -- 'BACKFILL_APPLIED' not found in output.log."
+          MARKER="BACKFILL_APPLIED"
+          if [ -n "$MANUAL_FILE" ]; then
+            MARKER="MANUAL_GAMES_APPLIED"
+            if [ "$MANUAL_REMOVE" = "true" ]; then
+              MARKER="MANUAL_GAMES_REMOVED"
+            fi
+          fi
+          if ! grep -q "$MARKER" output.log; then
+            echo "::error::No confirmation that the run wrote anything -- '$MARKER' not found in output.log."
             exit 1
           fi
-          grep "BACKFILL_APPLIED" output.log
+          grep "$MARKER" output.log
 
       - name: Upload run log artifact
         if: always()

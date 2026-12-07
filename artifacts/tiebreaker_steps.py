@@ -39,7 +39,7 @@ driver (T3) gets wired INTO schedule.py by T4, so this module importing schedule
 a real circular-import risk. Every helper below filters to ONE team's own-perspective rows
 before tallying, exactly like the original fix.
 
-INPUT ROW SHAPE (schedule_grid, see database/migrations/0003_schedule_grid_view.sql): each row
+INPUT ROW SHAPE (schedule_grid, see database/schema/d1.sql): each row
 carries at least season (int), team (str), opponent (str), status ('win'|'loss'|'upcoming'),
 conference_game (bool), team_score (int|None), opp_score (int|None). A row's `conference` value
 is the TEAM's own conference for that game, not necessarily ctx.conference -- but since
@@ -774,7 +774,7 @@ def total_wins_capped(
     field and keeps everything that is not `fbs`).
 
     That roster is a POSITIVE list of non-FBS schools, which is why it is sound here even though
-    a superficially similar negative test is not. database/migrations/0003_schedule_grid_view.sql
+    a superficially similar negative test is not. The schedule_grid design (database/schema/d1.sql)
     investigated and explicitly rejected "opponent not in teams.school" as an FCS signal, because
     teams.school lists only FBS teams and the absence of a name proves nothing about why it is
     absent. Membership in non_fbs_teams is an assertion rather than an absence, so it does not

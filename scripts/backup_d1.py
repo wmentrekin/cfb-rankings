@@ -3,7 +3,8 @@ Back up the Cloudflare D1 database to R2 (plan R12): a full SQL export, stored p
 `backups/d1/<YYYY-MM-DD>.sql` (UTC date) in the R2 bucket the artifacts use, keeping the newest
 26 and deleting older ones.
 
-Run it from the `Manual - D1 Backup` workflow (.github/workflows/d1-backup.yml).
+Run by the `Weekly - D1 Backup` workflow (.github/workflows/d1-backup.yml): Wednesdays on a
+schedule, or dispatched by hand.
 
 HOW
   1. POST https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/d1/database/
@@ -23,13 +24,14 @@ HOW
 CAVEATS
   * A D1 export BLOCKS every other query to the database while it runs (Cloudflare's docs: the
     database is unavailable to other requests for the export's duration). Never run it while a
-    weekly or manual pipeline run is in progress; the workflow shares the weekly-rankings
-    concurrency group for that reason.
+    weekly or manual pipeline run is in progress; the workflow is scheduled mid-week, away from
+    the pipeline's runs, for that reason (it has its own concurrency group, so weekly-update's
+    cancel-in-progress can never cut an export short).
   * The export reads every row, which counts toward D1's daily rows-read limit.
-  * UNVERIFIED until the first real run: the exact export response shape (the keys
-    `result.at_bookmark`, `result.status`, `result.result.signed_url`, `result.error`,
-    `result.messages` are taken from Cloudflare's API reference, not observed). Parsing is
-    defensive and fails loudly, printing the response, if the shape differs.
+  * The export response shape (`result.at_bookmark`, `result.status`,
+    `result.result.signed_url`, `result.error`, `result.messages`) was confirmed by the first
+    real run on 2026-12-01 (backups/d1/2026-12-01.sql, 16.5 MB). Parsing stays defensive and
+    fails loudly, printing the response, if Cloudflare ever changes it.
 
 RESTORE (outline): download the .sql from R2 and apply it to an empty D1 database, e.g.
   wrangler d1 execute <database> --remote --file=<date>.sql

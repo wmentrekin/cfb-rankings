@@ -16,7 +16,7 @@ Default (no `--publish`): read-only against the database; writes nothing except 
 
 CREDENTIALS REQUIRED
 --------------------
-  default:    the database settings for DB_BACKEND (DB_* for Postgres, CF_* for D1)
+  default:    the D1 settings CF_ACCOUNT_ID / CF_D1_DATABASE_ID / CF_D1_API_TOKEN
   --publish:  the same, plus R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET_NAME
 
 Usage:

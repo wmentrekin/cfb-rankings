@@ -261,7 +261,7 @@ def test_write_all_replaces_each_week_drops_stale_teams_and_is_idempotent(local_
 
 def test_undo_point_is_printed_on_d1_only(local_db, capsys):
     stamp = rerun.datetime(2026, 12, 6, 15, 4, 5, 123456, tzinfo=rerun.timezone.utc)
-    assert rerun.print_undo_point(stamp) == ""  # local/Postgres: nothing to print
+    assert rerun.print_undo_point(stamp) == ""  # local backend: no Time Travel, nothing to print
     assert capsys.readouterr().out == ""
 
     class _D1Named:

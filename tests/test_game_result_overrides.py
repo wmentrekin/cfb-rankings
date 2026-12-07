@@ -5,7 +5,7 @@ No live database and no network: `apply_game_result_overrides` accepts an inject
 database `backend`, so these tests exercise the real parameterized SQL against a private
 in-memory db.LocalSQLiteBackend (the real D1 schema, through the same seam and value
 conversion the D1 backend uses) rather than mocking the SQL layer -- the same statements
-run against Postgres and D1 in production run here unmodified.
+run against D1 in production run here unmodified.
 
 The design and acceptance criteria this file covers are described in
 database/game_overrides.py's own docstring, which also documents the override entry format.
@@ -401,8 +401,8 @@ def test_shipped_override_file_is_raw_valid_json():
 
 # ===========================================================================
 # Fix cycle 1, item 1: load_overrides validates field presence but must also
-# validate type. A float score would apply and Postgres would silently ROUND
-# it on the implicit cast to integer -- exactly the failure mode this feature
+# validate type. A float score would apply and be stored as a fractional score
+# (SQLite keeps 7.4 as a REAL even in an INTEGER column) -- exactly the failure mode this feature
 # exists to prevent. isinstance(True, int) is True in Python, so a JSON `true`
 # must be rejected explicitly rather than passing an int check by accident.
 # ===========================================================================
@@ -417,7 +417,7 @@ def test_load_overrides_rejects_a_float_score():
             game_overrides.load_overrides(path=bad_path)
         except ValueError:
             raised = True
-        assert raised, "a float score must be rejected, not silently applied and rounded by Postgres"
+        assert raised, "a float score must be rejected, not silently applied"
     finally:
         Path(bad_path).unlink(missing_ok=True)
 

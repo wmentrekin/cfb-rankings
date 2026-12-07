@@ -33,8 +33,8 @@ def _extract_playoff_fields(game: dict) -> None:
     round_order is NOT one of them -- it lives on PlayoffMatchup, which belongs to a different
     endpoint (/playoffs/cfp), never called here. Reading playoff.get("round_order") was
     therefore reading a key that cannot exist on this object, silently returning None every time
-    (why playoff_round_order has been NULL for every season, not just 2025 -- see migration
-    0005's header). `round` is the field that does exist and was presumably intended; the DB
+    (why playoff_round_order has been NULL for every season, not just 2025 -- see the games
+    notes at the top of database/schema/d1.sql). `round` is the field that does exist and was presumably intended; the DB
     column name is unchanged (playoff_round_order), only this extraction's source key changes.
 
     Pulled out to a standalone function (rather than an inline loop in get_games_by_year_week)
@@ -144,7 +144,7 @@ def get_games_by_year_week(year, week=None, season_type='regular'):
     # playoff_home_seed/playoff_away_seed: same nullable-int, no-fillna discipline as
     # playoff_round_order above -- null for every non-CFP-bracket row, which is correct, not a
     # gap. K8: schema-confirmed only (GamePlayoff's home_seed/away_seed), never verified against
-    # a live CFBD payload from this sandbox -- see migration 0005's header.
+    # a live CFBD payload from this sandbox -- see the games notes in database/schema/d1.sql.
     games_df['playoff_home_seed'] = pd.to_numeric(games_df['playoff_home_seed'], errors="coerce").astype("Int64")
     games_df['playoff_away_seed'] = pd.to_numeric(games_df['playoff_away_seed'], errors="coerce").astype("Int64")
     # playoff_bracket_slot is documented by CFBD as a STRING field (not
@@ -174,7 +174,7 @@ def _upsert_games(games_df):
 
     Every column of the frame is written and every non-id column is updated on conflict
     (ON CONFLICT (id) DO UPDATE). start_date is a tz-aware UTC timestamp from CFBD; the D1 seam
-    stores it as naive-UTC 'YYYY-MM-DD HH:MM:SS' (database/db.py), Postgres as before.
+    stores it as naive-UTC 'YYYY-MM-DD HH:MM:SS' (database/db.py).
     """
     games_df = games_df.where(pd.notnull(games_df), None)
     return db.upsert("games", games_df, ["id"])
@@ -193,6 +193,35 @@ def load_games_to_db(year, week=None, season_type='regular'):
     games_df = get_games_by_year_week(year, week, season_type)
     _upsert_games(games_df)
     print(f"Games for year {year} week {week} loaded into DB (upsert completed).")
+    if season_type == 'postseason':
+        retired = retire_manual_cfp_rows(year)
+        if retired:
+            print(f"Retired {retired} hand-entered CFP row(s) for {year}: CFBD now lists those games.")
+
+
+# Hand-entered games (scripts/manual_games.py) use ids from here up; CFBD's are around 4e8.
+MANUAL_ID_FLOOR = 990_000_000
+
+# A hand-entered CFP game is retired as soon as CFBD lists a CFP game for its HOME team (the
+# hand-entered home side is always a real seeded team; the away side may be "TBD", so it is never
+# used to match). Matching on the team rather than the round name keeps this independent of
+# CFBD's exact round labels, and it is safe: a team's earliest CFBD CFP row is the game it was
+# hand-entered for (a bye team first appears in its quarterfinal).
+_RETIRE_MANUAL_CFP_SQL = (
+    "DELETE FROM games WHERE season = :season AND id >= :floor "
+    "AND playoff_round_name IS NOT NULL AND playoff_round_name <> '' "
+    "AND EXISTS (SELECT 1 FROM games c WHERE c.season = :season AND c.id < :floor "
+    "AND c.playoff_round_name IS NOT NULL AND c.playoff_round_name <> '' "
+    "AND (c.home_team = games.home_team OR c.away_team = games.home_team))"
+)
+
+
+def retire_manual_cfp_rows(year):
+    """Delete hand-entered CFP rows that CFBD's own rows now cover, so a game is never stored
+    twice. Returns the number of rows deleted. Idempotent; a no-op when nothing was hand-entered."""
+    return db.execute(
+        _RETIRE_MANUAL_CFP_SQL, {"season": int(year), "floor": MANUAL_ID_FLOOR}, idempotent=True,
+    ) or 0
 
 
 def load_upcoming_games_to_db(year, after_week):

@@ -42,8 +42,8 @@ calls it. (main.py wraps the call in its own try/except as a second line of
 defense per K5, but this module's own contract is: never raise.)
 
 All database access goes through the database seam (database/db.py) with bound
-parameters: one SELECT and one UPDATE per entry, so the same SQL runs on Postgres, D1
-and the in-process SQLite backend the tests use.
+parameters: one SELECT and one UPDATE per entry, so the same SQL runs on D1 and the
+in-process SQLite backend the tests use.
 """
 import json
 from pathlib import Path

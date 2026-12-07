@@ -41,8 +41,8 @@ is a single read-only `get_object` on the key it just wrote, to verify the round
 
 CREDENTIALS REQUIRED
 ---------------------
-  default (no --publish):  the database settings for DB_BACKEND only (DB_* for Postgres,
-                            CF_* for D1): read-only queries against schedule_grid, teams,
+  default (no --publish):  the D1 settings only (CF_ACCOUNT_ID / CF_D1_DATABASE_ID /
+                            CF_D1_API_TOKEN): read-only queries against schedule_grid, teams,
                             ratings, non_fbs_teams.
   --publish:                the same database settings, plus R2_ACCOUNT_ID / R2_ACCESS_KEY_ID /
                             R2_SECRET_ACCESS_KEY / R2_BUCKET_NAME -- both
