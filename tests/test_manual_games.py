@@ -45,12 +45,12 @@ def _load_script():
 
 mg = _load_script()
 
-# 2026 teams the file names, plus the committee's first two teams out (SEASON_RULES[2026]).
+# 2026 teams the file names, plus the committee's first four teams out (SEASON_RULES[2026]).
 _CONF_2026 = {
     "Georgia": "SEC", "Utah": "Big 12", "Notre Dame": "FBS Independents", "Wake Forest": "ACC",
     "Texas": "SEC", "Tennessee": "SEC", "Miami": "ACC", "BYU": "Big 12", "Indiana": "Big Ten",
     "Texas Tech": "Big 12", "Iowa": "Big Ten", "Boise State": "Pac-12",
-    "USC": "Big Ten", "Alabama": "SEC",
+    "USC": "Big Ten", "Alabama": "SEC", "Oklahoma": "SEC", "UCLA": "Big Ten",
 }
 _SEEDS = {
     "Georgia": 1, "Utah": 2, "Notre Dame": 3, "Wake Forest": 4, "Texas": 5, "Tennessee": 6,
@@ -282,7 +282,7 @@ def test_stored_2026_cfp_rows_switch_the_playoffs_payload_to_the_actual_bracket(
     assert payload["kind"] == "actual" and payload["as_of_week"] is None and payload["selection_date"] is None
     assert {t["team"]: t["seed"] for t in payload["teams"]} == _SEEDS
     assert [t["bye"] for t in payload["teams"]] == [True] * 4 + [False] * 8
-    assert [(t["team"], t["cfp_rank"]) for t in payload["first_out"]] == [("USC", 12), ("Alabama", 13)]
+    assert [(t["team"], t["cfp_rank"]) for t in payload["first_out"]] == [("USC", 12), ("Alabama", 13), ("Oklahoma", 14), ("UCLA", 15)]
 
     games = {g["slot"]: g for g in payload["games"]}
     assert len(payload["games"]) == 11
@@ -302,6 +302,14 @@ def test_stored_2026_cfp_rows_switch_the_playoffs_payload_to_the_actual_bracket(
         ((4, "Wake Forest", None), {**unknown, "from": "FR2"}, "Rose Bowl", "2027-01-01"),
         ((2, "Utah", None), {**unknown, "from": "FR3"}, "Fiesta Bowl", "2026-12-30"),
         ((3, "Notre Dame", None), {**unknown, "from": "FR4"}, "Cotton Bowl", "2027-01-01"),
+    ]
+    # Semifinals and the final have no stored rows yet: named and dated from SEASON_RULES.
+    later = [(games[s]["name"], games[s]["date"], games[s]["top"]["from"], games[s]["bottom"]["from"])
+             for s in ("SF1", "SF2", "CH")]
+    assert later == [
+        ("Orange Bowl", "2027-01-14", "QF1", "QF2"),   # Peach (Georgia) v Rose (Wake Forest) winners
+        ("Sugar Bowl", "2027-01-15", "QF3", "QF4"),    # Fiesta (Utah) v Cotton (Notre Dame) winners
+        ("National Championship", "2027-01-25", "SF1", "SF2"),
     ]
     assert "TBD" not in json.dumps(payload)
     assert [r["dates_label"] for r in payload["rounds"]] == ["Dec 18-19", "Dec 30 - Jan 1", "Jan 14-15", "Jan 25"]
