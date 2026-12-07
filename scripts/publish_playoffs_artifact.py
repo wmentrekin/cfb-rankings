@@ -101,8 +101,8 @@ def _print_summary(payload: dict) -> None:
         return f"from {s.get('from')}" if s.get("from") else "?"
 
     for g in payload.get("games", []):
-        print(f"  {g.get('slot'):4} {g.get('status'):9} {g.get('date') or '-':10} "
-              f"{g.get('name') or '-':22} {side(g['top'])} v {side(g['bottom'])}")
+        print(f"  {str(g.get('slot') or '-'):4} {str(g.get('status') or '-'):9} {str(g.get('date') or '-'):10} "
+              f"{str(g.get('name') or '-'):22} {side(g.get('top') or {})} v {side(g.get('bottom') or {})}")
     for t in payload.get("first_out", []):
         print(f"  out: {t.get('team')} (CFP {t.get('cfp_rank')})")
 

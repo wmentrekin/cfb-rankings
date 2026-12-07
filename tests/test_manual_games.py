@@ -340,3 +340,12 @@ def test_stored_2026_cfp_rows_give_each_playoff_team_its_season_grid_cell(loaded
         assert bowls(team)["status"] != "cfp"
     # the CFP rows do not touch the regular-season record
     assert teams["Texas"]["record"]["wins"] == 1 and teams["Texas"]["record"]["losses"] == 0
+
+
+def test_an_unplayed_cfbd_game_stored_0_0_shows_no_score(loaded_2026):
+    # CFBD lists an unplayed game with home_score = away_score = 0; the bracket must not print 0-0.
+    loaded_2026.execute("UPDATE games SET home_score = 0, away_score = 0 WHERE id = 990002601", idempotent=True)
+    payload = playoffs.load_playoffs_payload(2026)
+    texas = next(g for g in payload["games"] if g["top"]["team"] == "Texas")
+    assert texas["status"] == "scheduled"
+    assert texas["top"]["score"] is None and texas["bottom"]["score"] is None

@@ -619,15 +619,16 @@ def build_actual_bracket(
                 sides = [sides[1], sides[0]]
         else:
             sides.sort(key=lambda s_: (s_["seed"] is None, s_["seed"] or 99))
+        played = row.get("status") in ("win", "loss") and all(s["score"] is not None for s in sides)
         feeders = _feeder_slots(round_id, order)
         rendered = []
         for index, side in enumerate(sides):
             from_slot = feeders[index]
             if round_id == ROUND_QF and (side["seed"] or 99) <= len(QUARTER_BYE_SEEDS):
                 from_slot = None
-            rendered.append(_side(side["seed"], side["team"], side["score"], from_slot))
+            # CFBD stores an unplayed game as 0-0: a score is only shown once the game is played.
+            rendered.append(_side(side["seed"], side["team"], side["score"] if played else None, from_slot))
 
-        played = row.get("status") in ("win", "loss") and all(s["score"] is not None for s in sides)
         winner = None
         if played and sides[0]["score"] != sides[1]["score"]:
             winner = "top" if sides[0]["score"] > sides[1]["score"] else "bottom"
