@@ -110,12 +110,20 @@ SEASON_RULES: Dict[int, Dict[str, Any]] = {
         # Selection Day: the committee's final rankings and the bracket (collegefootballplayoff.com).
         # Published with the projection so the site can say when the real field is announced.
         "selection_date": "2026-12-06",
-        # The first teams left out, as (team, CFP committee rank), from the committee's final
-        # rankings of December 6, 2026. Entered by hand as for 2025. USC (12) and Alabama (13)
-        # are confirmed by NCAA.com and On3; the committee's Nos. 14 and 15 are not yet
-        # confirmed by a source, so they are left out rather than guessed. Used only once the
-        # stored CFP rows switch 2026 to the actual bracket; the projection ignores it.
-        "actual_first_out": [("USC", 12), ("Alabama", 13)],
+        # The first four teams left out, as (team, CFP committee rank), from the committee's
+        # final rankings of December 6, 2026. Entered by hand as for 2025 (USC and Alabama per
+        # NCAA.com and On3; Oklahoma and UCLA from the owner). Used only once the stored CFP
+        # rows switch 2026 to the actual bracket; the projection ignores it.
+        "actual_first_out": [("USC", 12), ("Alabama", 13), ("Oklahoma", 14), ("UCLA", 15)],
+        # Names and dates for bracket games that have no stored row yet (their teams are not
+        # known until the rounds before are played). Announced with the bracket: the Peach and
+        # Rose Bowl winners (QF1, QF2) meet in the Orange Bowl, the Fiesta and Cotton Bowl
+        # winners (QF3, QF4) in the Sugar Bowl. A stored game for the slot always wins.
+        "scheduled_games": {
+            "SF1": {"name": "Orange Bowl", "date": "2027-01-14"},
+            "SF2": {"name": "Sugar Bowl", "date": "2027-01-15"},
+            "CH": {"name": "National Championship", "date": "2027-01-25"},
+        },
         "round_dates": {
             ROUND_FIRST: "Dec 18-19",
             ROUND_QF: "Dec 30 - Jan 1",
@@ -611,15 +619,16 @@ def build_actual_bracket(
                 sides = [sides[1], sides[0]]
         else:
             sides.sort(key=lambda s_: (s_["seed"] is None, s_["seed"] or 99))
+        played = row.get("status") in ("win", "loss") and all(s["score"] is not None for s in sides)
         feeders = _feeder_slots(round_id, order)
         rendered = []
         for index, side in enumerate(sides):
             from_slot = feeders[index]
             if round_id == ROUND_QF and (side["seed"] or 99) <= len(QUARTER_BYE_SEEDS):
                 from_slot = None
-            rendered.append(_side(side["seed"], side["team"], side["score"], from_slot))
+            # CFBD stores an unplayed game as 0-0: a score is only shown once the game is played.
+            rendered.append(_side(side["seed"], side["team"], side["score"] if played else None, from_slot))
 
-        played = row.get("status") in ("win", "loss") and all(s["score"] is not None for s in sides)
         winner = None
         if played and sides[0]["score"] != sides[1]["score"]:
             winner = "top" if sides[0]["score"] > sides[1]["score"] else "bottom"
@@ -758,6 +767,20 @@ def build_playoffs_payload(
             rows_out.append({**out_row(team), "cfp_rank": cfp_rank})
         return rows_out
 
+    def fill_scheduled_games(games: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Name and date the bracket slots that have no stored game yet, from the season's
+        hand-entered `scheduled_games`. Only empty fields are filled, so a stored game wins."""
+        scheduled = rules.get("scheduled_games") or {}
+        filled = []
+        for game in games:
+            extra = scheduled.get(game["slot"])
+            if extra:
+                game = {**game,
+                        "name": game["name"] or extra.get("name"),
+                        "date": game["date"] or extra.get("date")}
+            filled.append(game)
+        return filled
+
     def actual_payload(bracket: Dict[str, Any]) -> Dict[str, Any]:
         teams = []
         for team, seed in sorted(bracket["seeds"].items(), key=lambda kv: kv[1]):
@@ -775,7 +798,7 @@ def build_playoffs_payload(
             "season": season, "kind": "actual", "as_of_week": None,
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
             "teams": teams, "rounds": _rounds_block(rules, bracket["round_dates"]),
-            "games": bracket["games"], "first_out": actual_first_out(set(bracket["seeds"])),
+            "games": fill_scheduled_games(bracket["games"]), "first_out": actual_first_out(set(bracket["seeds"])),
             "selection_date": None,
         }
 
