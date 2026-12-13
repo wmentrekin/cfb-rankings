@@ -24,9 +24,11 @@ HOW
 CAVEATS
   * A D1 export BLOCKS every other query to the database while it runs (Cloudflare's docs: the
     database is unavailable to other requests for the export's duration). Never run it while a
-    weekly or manual pipeline run is in progress; the workflow is scheduled mid-week, away from
-    the pipeline's runs, for that reason (it has its own concurrency group, so weekly-update's
-    cancel-in-progress can never cut an export short).
+    weekly or manual pipeline run is in progress. The workflow (d1-backup.yml) enforces that:
+    its backup job shares the pipeline's `weekly-rankings` concurrency group with
+    cancel-in-progress false, so an export queues behind a pipeline run (and a pipeline run
+    behind an export) instead of overlapping it, and neither is ever cut short. Run by hand
+    outside that workflow, it has no such protection.
   * The export reads every row, which counts toward D1's daily rows-read limit.
   * The export response shape (`result.at_bookmark`, `result.status`,
     `result.result.signed_url`, `result.error`, `result.messages`) was confirmed by the first

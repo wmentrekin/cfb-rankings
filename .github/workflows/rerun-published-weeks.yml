@@ -35,10 +35,11 @@ on:
         default: ''
 
 concurrency:
-  # Never alongside itself. It cannot share a group with weekly-update.yml, whose group cancels
-  # runs in progress and would kill a rerun mid-publish. Do not start it while a weekly run is
-  # in progress; if one lands anyway, the script's last step re-points the "latest" keys at the
-  # newest week in the database.
+  # Never alongside itself. Its own group, not weekly-update.yml's weekly-rankings: GitHub keeps
+  # one pending run per group, so a rerun waiting there could replace (or be replaced by) a
+  # queued weekly run or D1 backup. Do not start it while a weekly run is in progress; if one
+  # lands anyway, the script's last step re-points the "latest" keys at the newest week in the
+  # database.
   group: rerun-published-weeks
   cancel-in-progress: false
 
