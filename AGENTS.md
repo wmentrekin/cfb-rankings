@@ -23,6 +23,7 @@ This repo is not intended to become the long-term public website surface.
 - the Streamlit app has been retired: `frontend/streamlit_app.py` is deleted and the deployed Streamlit Cloud app has been taken down
 - the public-facing rankings experience now lives in `personal-site`, which reads published ranking artifacts from Cloudflare R2 (it does not query this repo's database directly)
 - scheduled and manual GitHub Actions runs exist under `.github/workflows/`
+- scheduling: a Cloudflare Worker in `personal-site/scheduler` is the primary scheduler. At 11:23 UTC it starts `weekly-update.yml` (Sundays, and daily Dec 14, 2026 - Jan 26, 2027 for bowl season) and `d1-backup.yml` (Wednesdays) via `workflow_dispatch`. Each workflow keeps one late fallback cron (`weekly-update.yml` Sundays 15:23 UTC, `d1-backup.yml` Wednesdays 18:23 UTC) whose `gate` job skips the firing when a `workflow_dispatch` run succeeded since that day's 11:23 UTC slot; otherwise the fallback does the work and a final `worker-missed` job fails on purpose so GitHub emails the owner. The Worker calls these workflows by file name: renaming either breaks it
 - the model and pipeline are already cleanly separated from the website repo
 - Cloudflare D1 is this repo's internal operational database (ingestion + model execution); it is not read by any public-facing surface. See **Database** below
 
@@ -36,7 +37,7 @@ The operational database is Cloudflare D1 (SQLite), on the Free plan.
 - failures: any database error ends an entry point with a `DB_FAILURE` line and a non-zero exit (`database/db_failures.py`); the workflows grep for it and turn the job red
 - quirk: D1 binds every JSON number parameter as REAL, so `database/db.py` sends a number bound to a TEXT column (e.g. `teams.zip`, `games.playoff_bracket_slot`) as text; otherwise it would be stored as `'30332.0'`
 - limits: the Free plan has hard daily limits of 100k rows written and 5M rows read (reset 00:00 UTC). Every index entry counts as a row written, so keep indexes minimal, and prefer targeted reads over full-table scans
-- backups: `.github/workflows/d1-backup.yml` exports the database weekly (Wednesday 13:17 UTC, away from the Sunday pipeline run, because an export blocks other queries while it runs) to R2 at `backups/d1/<YYYY-MM-DD>.sql`, keeping the newest 26 (`scripts/backup_d1.py`). Restore one into an empty database with `wrangler d1 execute <database> --remote --file=<date>.sql`
+- backups: `.github/workflows/d1-backup.yml` exports the database weekly (Wednesdays; see **Scheduling** below). An export blocks other queries while it runs, so its job shares the pipeline's `weekly-rankings` concurrency group (cancel-in-progress false) and queues behind a pipeline run instead of overlapping it. It writes to R2 at `backups/d1/<YYYY-MM-DD>.sql`, keeping the newest 26 (`scripts/backup_d1.py`). Restore one into an empty database with `wrangler d1 execute <database> --remote --file=<date>.sql`
 - undo: D1 Time Travel keeps 7 days of point-in-time history. `wrangler d1 time-travel restore <database> --timestamp=<UTC timestamp>` rewinds the WHOLE database to that moment (every later write is reverted too); `scripts/rerun_published_weeks.py` prints the exact command before its first write
 
 ## Long-Term Vision

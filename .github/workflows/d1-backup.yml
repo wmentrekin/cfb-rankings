@@ -1,31 +1,111 @@
 name: Weekly - D1 Backup
 
 # Exports the Cloudflare D1 database and stores it privately in R2 at backups/d1/<YYYY-MM-DD>.sql,
-# keeping the newest 26 (scripts/backup_d1.py). Weekly on a schedule, and by hand whenever a
-# fresh copy is wanted (before a risky manual change, say). D1 Time Travel (7 days) covers
-# short-range undo; these exports are the long-range copies.
+# keeping the newest 26 (scripts/backup_d1.py). Weekly, and by hand whenever a fresh copy is
+# wanted (before a risky manual change, say). D1 Time Travel (7 days) covers short-range undo;
+# these exports are the long-range copies.
 #
 # The job fails when the script exits non-zero or its log contains DB_FAILURE.
+#
+# WHO STARTS THIS: a Cloudflare Worker in personal-site/scheduler starts this workflow with
+# workflow_dispatch at 11:23 UTC on Wednesdays. THIS FILE NAME IS USED BY
+# personal-site/scheduler. Renaming this file breaks the Worker (its dispatch call 404s every
+# week); change both together.
+#
+# A D1 export blocks every other query to the database while it runs, so it must never overlap
+# a pipeline run. Rather than relying on a quiet mid-week slot, the backup job shares
+# weekly-update.yml's concurrency group (weekly-rankings, cancel-in-progress false): an export
+# that arrives while a pipeline run is in progress (daily in bowl season) queues behind it, and
+# a pipeline run that arrives during an export waits for it.
 
 on:
   schedule:
-    # Wednesdays at 13:17 UTC. A D1 export blocks every other query to the database while it
-    # runs, so it must not overlap a pipeline run. Mid-week keeps it well clear of the Sunday
-    # 07:00 UTC weekly run (which GitHub often starts 8-9 hours late) and of weekly-update's
-    # dated Dec 7/8 09:00 UTC one-offs; the odd minute avoids the top-of-hour scheduling crush.
-    - cron: '17 13 * * 3'
+    # FALLBACK ONLY: Wednesdays 18:23 UTC, seven hours after the Worker's 11:23 start. The
+    # `gate` job below skips this firing when a workflow_dispatch run of this workflow succeeded
+    # since that Wednesday's 11:23 UTC slot (normally the Worker's). If none did, this firing
+    # takes the backup late, then the `worker-missed` job fails on purpose so GitHub emails the
+    # owner.
+    - cron: '23 18 * * 3'
   workflow_dispatch:
 
-# Its own group, not weekly-rankings: weekly-update.yml cancels in-progress runs in that group,
-# and a backup must never be cancelled half-way by (or cancel) a pipeline run. The mid-week
-# schedule is what keeps the two apart; do not start a manual backup while a pipeline run is
-# in progress.
-concurrency:
-  group: d1-backup
-  cancel-in-progress: false
-
 jobs:
+  gate:
+    # Manual and Worker (workflow_dispatch) runs always run. The fallback schedule runs only when
+    # no workflow_dispatch run of this workflow succeeded since the most recent Wednesday 11:23
+    # UTC. An API error fails open (runs): a duplicate backup is safe, a missed one is not.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      worker_missed: ${{ steps.decide.outputs.worker_missed }}
+    steps:
+      - name: Decide whether to run
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_FILE: d1-backup.yml
+        run: |
+          # The Worker's start slot for the run that should already exist at epoch second $1,
+          # printed as an ISO 8601 UTC timestamp. GNU date; UTC has no DST, so a day is 86400 s.
+          slot() {
+            local now=$1 today day_slot cand i
+            today=$(date -u -d "@$now" +%F)
+            day_slot=$(date -u -d "$today 11:23:00 UTC" +%s)
+            # The most recent Wednesday 11:23 at or before now (up to 7 days back when it is
+            # Wednesday before 11:23).
+            for i in 0 1 2 3 4 5 6 7; do
+              cand=$((day_slot - i * 86400))
+              if (( cand <= now )) && [ "$(date -u -d "@$cand" +%w)" = "3" ]; then break; fi
+            done
+            date -u -d "@$cand" +%Y-%m-%dT%H:%M:%SZ
+          }
+
+          # Writes run=... and worker_missed=... to $GITHUB_OUTPUT; explains itself on stdout.
+          decide() {
+            local run=true missed=false now slot_ts count
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              # NOW_OVERRIDE exists only for tests (tests/test_fallback_gate.py); never set it here.
+              now=$(date -u -d "${NOW_OVERRIDE:-now}" +%s) || now=''
+              slot_ts=''
+              if [ -n "$now" ]; then slot_ts=$(slot "$now") || slot_ts=''; fi
+              if [ -n "$slot_ts" ] && count=$(gh api "repos/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&status=success&created=%3E%3D${slot_ts}&per_page=1" --jq '.total_count') \
+                  && [[ "$count" =~ ^[0-9]+$ ]]; then
+                if (( count > 0 )); then
+                  run=false
+                  echo "A workflow_dispatch run (normally the Worker's) succeeded since $slot_ts; skipping this fallback."
+                else
+                  missed=true
+                  echo "::warning::No Worker run found since $slot_ts"
+                fi
+              else
+                # Fail open: a duplicate run is safe, a missed one is not.
+                missed=true
+                echo "::warning::No Worker run found since $slot_ts (the GitHub API query failed, so running anyway)"
+              fi
+            fi
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+            echo "worker_missed=$missed" >> "$GITHUB_OUTPUT"
+            echo "run=$run worker_missed=$missed"
+          }
+
+          decide
+
   backup:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    # Shares weekly-update.yml's job-level group, so an export never overlaps a pipeline run
+    # (whichever arrives second waits). cancel-in-progress is false: a backup is never cut off
+    # half-way, and never cuts off a pipeline run. GitHub keeps only one PENDING run per group:
+    # a manual database workflow dispatched while a backup waits replaces it; the Wednesday
+    # fallback cron recovers the backup.
+    concurrency:
+      group: weekly-rankings
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -70,3 +150,14 @@ jobs:
           name: d1-backup-log
           path: backup.log
           if-no-files-found: ignore
+
+  worker-missed:
+    # Raises the alarm when the fallback cron had to do the Worker's job: failing on purpose
+    # makes GitHub email the owner. A separate job, so the backup's own result is untouched.
+    needs: [gate, backup]
+    if: always() && needs.gate.outputs.worker_missed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report that the Worker missed this run
+        run: echo "::error::No successful workflow_dispatch run since the 11:23 UTC slot (the scheduler Worker missed it, or its run failed); this fallback did the work." && exit 1

@@ -4,82 +4,131 @@ name: Weekly Rankings - Auto Update
 # CF_D1_DATABASE_ID and CF_D1_API_TOKEN secrets, which every step that touches the database
 # receives (here and in the other database workflows). D1's Free plan has hard daily limits
 # (100k rows written, 5M rows read, reset at 00:00 UTC); hitting one fails the run with
-# DB_FAILURE. The weekly D1 export (d1-backup.yml) runs mid-week, away from this schedule.
+# DB_FAILURE. The weekly D1 export (d1-backup.yml) shares this job's concurrency group, so
+# whichever of the two arrives second waits for the other to finish.
+#
+# WHO STARTS THIS: a Cloudflare Worker in personal-site/scheduler starts this workflow with
+# workflow_dispatch at 11:23 UTC on Sundays, and daily from Dec 14, 2026 to Jan 26, 2027
+# (bowl and playoff season, so results land the morning after they are played). The Worker
+# exists because GitHub runs scheduled workflows best-effort: the old Sunday cron started
+# hours late (15:55 and 16:01 UTC on Nov 29 and Dec 6, 2026) or not at all.
+#
+# THIS FILE NAME IS USED BY personal-site/scheduler. Renaming this file breaks the Worker (its
+# dispatch call 404s every day); change both together.
 
 on:
   schedule:
-    # Every Sunday at 06:23 UTC = 01:23 ET, ALL YEAR, plus a BACKUP firing at 13:41 UTC.
+    # FALLBACK ONLY: Sundays 15:23 UTC, four hours after the Worker's 11:23 start. The `gate`
+    # job below skips this firing when a workflow_dispatch run of this workflow succeeded since
+    # that day's 11:23 UTC slot (normally the Worker's). If none did -- the Worker missed, or
+    # its run failed -- this firing does the work late, then the `worker-missed` job fails on
+    # purpose so GitHub emails the owner. Bowl-season weekdays have no fallback cron: the next
+    # day's Worker run catches up.
     #
-    # WHY TWO LINES, AND WHY NOT ON THE HOUR: GitHub runs scheduled workflows best-effort. A
-    # cron line only queues the run; GitHub can start it hours late under load (the 07:00 slot
-    # started at 15:55 and 16:01 UTC on Nov 29 and Dec 6, 2026) or drop it. Load peaks at the
-    # top of the hour, so both lines sit on odd minutes, and the second catches a dropped or
-    # badly delayed first. The run is idempotent, so two firings on the same day are safe: in
-    # season the second re-rates the same week to the same result; after the season it only
-    # refreshes the Season Grid and bracket. The gate below lists both as weekly schedules.
+    # Do not switch this off after the season: the run works out for itself what there is to
+    # do (season_end.py). In season it rates and publishes the week. After conference
+    # championship week it stops computing rankings and only brings in bowl and playoff results
+    # for the Season Grid and the bracket. Once the season's last game is more than a week old
+    # it does nothing until next August.
     #
-    # Do not switch these off after the season. Do not switch this off after the
-    # season: the run works out for itself what there is to do (season_end.py). In season it
-    # rates and publishes the week. After conference championship week it stops computing
-    # rankings and only brings in bowl and playoff results for the Season Grid and the bracket.
-    # Once the season's last game is more than a week old it does nothing until next August.
-    #
-    # If a future season opens with Week 1 games on the Sunday or Monday, this run would fire
-    # before Week 1 is complete. The 2026 season needed exactly that treatment and was handled
-    # with a one-off extra cron plus a gate job that suppressed the regular Sunday firing; both
-    # were removed once the delayed run had shipped. Prefer that shape again -- a dated one-off
-    # plus a gate that self-disarms -- over moving this line, and delete both afterwards, since
-    # a bare `cron: '0 7 8 9 *'` recurs every year.
-    - cron: '23 6 * * 0'
-    - cron: '41 13 * * 0'
-    # DATED ONE-OFFS for the 2026 playoff field (selection day is Sunday Dec 6, 2026; the
-    # regular Sunday run above fires before the bracket is announced). These re-run the
-    # pipeline on the Monday and Tuesday after, so the postseason ingest picks up the real
-    # first-round and quarterfinal games and the playoffs artifact switches from a projection
-    # to the actual bracket without waiting a week. Two shots in case CFBD lists the games
-    # late; the run is idempotent. A bare dated cron recurs EVERY year, so the `gate` job
-    # below only lets these fire in 2026. Delete both lines and the gate's year check once
-    # the 2026 bracket has shipped.
-    - cron: '17 9 7 12 *'
-    - cron: '17 9 8 12 *'
+    # If a future season opens with Week 1 games on the Sunday or Monday, the Sunday run fires
+    # before Week 1 is complete. The 2026 season handled that with a dated one-off plus a gate
+    # that suppressed the regular Sunday firing, both removed once the delayed run had shipped.
+    # With the Worker, the equivalent is a dated job in personal-site/scheduler; a bare dated
+    # cron here (`cron: '0 7 8 9 *'`) would recur every year.
+    - cron: '23 15 * * 0'
   workflow_dispatch:
     inputs:
       week:
         description: 'Optional week override (leave blank to compute from the date)'
         required: false
 
-concurrency:
-  group: weekly-rankings
-  cancel-in-progress: true
-
 jobs:
   gate:
-    # Decides whether this firing should run at all. The weekly Sunday schedule and manual
-    # dispatches always run. A dated one-off schedule (see the cron comments above) runs only
-    # in the year it was written for, so it disarms itself instead of recurring annually.
+    # Decides whether this firing should run at all. Manual and Worker (workflow_dispatch) runs
+    # always run. The fallback schedule runs only when no workflow_dispatch run of this
+    # workflow succeeded since the most recent 11:23 UTC slot: the most recent Sunday 11:23,
+    # or, in the bowl window (Dec 14, 2026 - Jan 26, 2027, by UTC date), the most recent
+    # day's 11:23. An API error fails open (runs), because a duplicate run is safe and a
+    # missed one is not. A skipped firing never reaches weekly_update or its concurrency group.
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
     outputs:
       run: ${{ steps.decide.outputs.run }}
+      worker_missed: ${{ steps.decide.outputs.worker_missed }}
     steps:
-      - id: decide
+      - name: Decide whether to run
+        id: decide
         env:
           EVENT_NAME: ${{ github.event_name }}
-          SCHEDULE: ${{ github.event.schedule }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_FILE: weekly-update.yml
         run: |
-          RUN=true
-          # The two weekly Sunday schedules; anything else is a dated one-off.
-          WEEKLY="23 6 * * 0|41 13 * * 0"
-          if [ "$EVENT_NAME" = "schedule" ] && ! printf '%s\n' "$WEEKLY" | tr '|' '\n' | grep -qxF "$SCHEDULE"; then
-            if [ "$(date -u +%Y)" != "2026" ]; then
-              RUN=false
-              echo "Dated one-off schedule '$SCHEDULE' is expired (not 2026); skipping."
+          # The Worker's start slot for the run that should already exist at epoch second $1,
+          # printed as an ISO 8601 UTC timestamp. GNU date; UTC has no DST, so a day is 86400 s.
+          slot() {
+            local now=$1 today day_slot cand i
+            today=$(date -u -d "@$now" +%F)
+            day_slot=$(date -u -d "$today 11:23:00 UTC" +%s)
+            if [[ ! "$today" < "2026-12-14" && ! "$today" > "2027-01-26" ]]; then
+              # Bowl window: the Worker starts a run every day.
+              cand=$day_slot
+              if (( now < cand )); then cand=$((cand - 86400)); fi
+            else
+              # Weekly: the most recent Sunday 11:23 at or before now (up to 7 days back when
+              # it is Sunday before 11:23).
+              for i in 0 1 2 3 4 5 6 7; do
+                cand=$((day_slot - i * 86400))
+                if (( cand <= now )) && [ "$(date -u -d "@$cand" +%w)" = "0" ]; then break; fi
+              done
             fi
-          fi
-          echo "run=$RUN" >> "$GITHUB_OUTPUT"
+            date -u -d "@$cand" +%Y-%m-%dT%H:%M:%SZ
+          }
+
+          # Writes run=... and worker_missed=... to $GITHUB_OUTPUT; explains itself on stdout.
+          decide() {
+            local run=true missed=false now slot_ts count
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              # NOW_OVERRIDE exists only for tests (tests/test_fallback_gate.py); never set it here.
+              now=$(date -u -d "${NOW_OVERRIDE:-now}" +%s) || now=''
+              slot_ts=''
+              if [ -n "$now" ]; then slot_ts=$(slot "$now") || slot_ts=''; fi
+              if [ -n "$slot_ts" ] && count=$(gh api "repos/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&status=success&created=%3E%3D${slot_ts}&per_page=1" --jq '.total_count') \
+                  && [[ "$count" =~ ^[0-9]+$ ]]; then
+                if (( count > 0 )); then
+                  run=false
+                  echo "A workflow_dispatch run (normally the Worker's) succeeded since $slot_ts; skipping this fallback."
+                else
+                  missed=true
+                  echo "::warning::No Worker run found since $slot_ts"
+                fi
+              else
+                # Fail open: a duplicate run is safe, a missed one is not.
+                missed=true
+                echo "::warning::No Worker run found since $slot_ts (the GitHub API query failed, so running anyway)"
+              fi
+            fi
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+            echo "worker_missed=$missed" >> "$GITHUB_OUTPUT"
+            echo "run=$run worker_missed=$missed"
+          }
+
+          decide
 
   weekly_update:
     needs: gate
     if: needs.gate.outputs.run == 'true'
+    # On the job, not the workflow, so a gate-skipped fallback never enters the group. Shared
+    # with d1-backup.yml (an export blocks every other query while it runs) and the manual
+    # database workflows. cancel-in-progress is false: a later arrival waits; nothing is cut
+    # off mid-write.
+    concurrency:
+      group: weekly-rankings
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -208,3 +257,14 @@ jobs:
           fi
           exit $failed
 
+  worker-missed:
+    # Raises the alarm when the fallback cron had to do the Worker's job: failing on purpose
+    # makes GitHub email the owner. A separate job, so weekly_update's own result is untouched;
+    # always() so it still reports when weekly_update failed.
+    needs: [gate, weekly_update]
+    if: always() && needs.gate.outputs.worker_missed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report that the Worker missed this run
+        run: echo "::error::No successful workflow_dispatch run since the 11:23 UTC slot (the scheduler Worker missed it, or its run failed); this fallback did the work." && exit 1

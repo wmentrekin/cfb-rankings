@@ -202,10 +202,12 @@ WORKFLOW = REPO / ".github" / "workflows" / "d1-backup.yml"
 def test_workflow_wiring():
     src = WORKFLOW.read_text()
     assert "workflow_dispatch:" in src
-    # Weekly, Wednesday 13:17 UTC: away from Sunday's run (often hours late) and Dec 7/8 runs.
-    assert "- cron: '17 13 * * 3'" in src
-    assert "group: d1-backup" in src and "cancel-in-progress: false" in src
-    assert "group: weekly-rankings" not in src
+    # One fallback cron, Wednesday 18:23 UTC (the Worker starts it at 11:23). The export shares
+    # the pipeline's group and never cancels, so it queues behind a pipeline run.
+    assert re.findall(r"- cron: '([^']+)'", src) == ["23 18 * * 3"]
+    assert "group: weekly-rankings" in src and "cancel-in-progress: false" in src
+    assert "cancel-in-progress: true" not in src
+    assert "group: d1-backup" not in src
     for secret in ("CF_ACCOUNT_ID", "CF_D1_DATABASE_ID", "CF_D1_API_TOKEN",
                    "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME"):
         assert f"{secret}: ${{{{ secrets.{secret} }}}}" in src

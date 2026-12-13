@@ -9,7 +9,7 @@ Each workflow that runs Python against the database must:
     could hide its non-zero exit.
 
 The Supabase maintenance workflows (db-keepalive.yml, db-backup.yml) are gone; d1-backup.yml
-runs weekly mid-week in its own concurrency group.
+runs weekly on Wednesdays and queues behind the pipeline in its weekly-rankings concurrency group.
 
 The checks read the workflow text rather than parsing YAML: pyyaml is not a dependency of the
 pipeline extra, and a check that silently skips would not guard anything. Steps are split on the
@@ -107,16 +107,62 @@ def test_supabase_and_migration_workflows_are_gone(name):
     assert not (WORKFLOWS / name).exists(), f"{name} should have been removed with Supabase"
 
 
-def test_d1_backup_runs_weekly_on_wednesday_in_its_own_group():
+def _job(src, name):
+    """The text of top-level job `name` (2-space indent) up to the next job."""
+    m = re.search(rf"\n  {re.escape(name)}:\n(.*?)(?=\n  [\w-]+:\n|\Z)", src, re.S)
+    assert m, f"no job {name!r}"
+    return m.group(1)
+
+
+JOB_CONCURRENCY = "    concurrency:\n      group: weekly-rankings\n      cancel-in-progress: false\n"
+
+
+def test_d1_backup_runs_weekly_on_wednesday_behind_the_pipeline():
     src = _src("d1-backup.yml")
-    assert "- cron: '17 13 * * 3'" in src
+    assert "- cron: '23 18 * * 3'" in src
     assert len(re.findall(r"- cron:", src)) == 1
     assert "workflow_dispatch:" in src
-    assert re.search(r"concurrency:\n  group: d1-backup\n  cancel-in-progress: false", src)
-    assert "group: weekly-rankings" not in src
-    # The reason it is mid-week must stay next to the schedule.
+    # Job-level, shared with the pipeline, never cancelling: an export queues behind a run.
+    assert not re.search(r"^concurrency:", src, re.M)
+    assert "group: d1-backup" not in src
+    backup = _job(src, "backup")
+    assert JOB_CONCURRENCY in backup
+    assert "    needs: gate\n    if: needs.gate.outputs.run == 'true'\n" in backup
     header = src[: src.index("jobs:")]
     assert "blocks every other query" in header
+    assert "personal-site/scheduler" in header and "breaks the Worker" in header
+
+
+def test_weekly_update_has_one_fallback_cron_and_a_job_level_group():
+    src = _src("weekly-update.yml")
+    assert re.findall(r"- cron: '([^']+)'", src) == ["23 15 * * 0"]
+    assert not re.search(r"^concurrency:", src, re.M)
+    assert "cancel-in-progress: true" not in src
+    weekly = _job(src, "weekly_update")
+    assert JOB_CONCURRENCY in weekly
+    assert "    needs: gate\n    if: needs.gate.outputs.run == 'true'\n" in weekly
+    # The expired 2026 one-offs and the gate's year check are gone.
+    assert "date -u +%Y" not in src and "17 9 7 12" not in src
+    header = src[: src.index("\non:")]
+    assert "personal-site/scheduler" in header and "breaks the Worker" in header
+    assert "11:23 UTC" in header
+
+
+@pytest.mark.parametrize("name, main_job", [("weekly-update.yml", "weekly_update"),
+                                            ("d1-backup.yml", "backup")])
+def test_gate_and_worker_missed_jobs(name, main_job):
+    src = _src(name)
+    gate = _job(src, "gate")
+    assert "    permissions:\n      actions: read\n" in gate
+    assert "GH_TOKEN: ${{ github.token }}" in gate
+    assert "worker_missed: ${{ steps.decide.outputs.worker_missed }}" in gate
+    assert f"WORKFLOW_FILE: {name}" in gate
+    missed = _job(src, "worker-missed")
+    assert f"    needs: [gate, {main_job}]\n" in missed
+    assert "    if: always() && needs.gate.outputs.worker_missed == 'true'\n" in missed
+    assert "exit 1" in missed
+    # Declared last, after the main job.
+    assert src.index("\n  worker-missed:\n") > src.index(f"\n  {main_job}:\n")
 
 
 @pytest.mark.parametrize("name", DB_WORKFLOWS)
@@ -146,7 +192,9 @@ def test_db_failure_fails_the_job(name):
 
 
 def test_weekly_update_db_failure_sits_with_the_other_markers_and_not_the_deploy_hook():
-    steps = _steps("weekly-update.yml")
+    # The weekly_update job's own steps (the worker-missed job comes after it in the file).
+    job = _job(_src("weekly-update.yml"), "weekly_update")
+    steps = [p for p in re.split(r"\n(?=      - )", job) if p.startswith("      - ")]
     hook = next(s for s in steps if _field(s, "- name") == "Trigger personal-site rebuild")
     final = steps[-1]
     # INGEST_FAILURE does not hold back the deploy hook; DB_FAILURE mirrors that.
