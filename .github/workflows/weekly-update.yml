@@ -52,6 +52,7 @@ jobs:
     # day's 11:23. An API error fails open (runs), because a duplicate run is safe and a
     # missed one is not. A skipped firing never reaches weekly_update or its concurrency group.
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: read
     env:
@@ -93,9 +94,10 @@ jobs:
             local run=true missed=false now slot_ts count
             if [ "$EVENT_NAME" = "schedule" ]; then
               # NOW_OVERRIDE exists only for tests (tests/test_fallback_gate.py); never set it here.
-              now=$(date -u -d "${NOW_OVERRIDE:-now}" +%s)
-              slot_ts=$(slot "$now")
-              if count=$(gh api "repos/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&status=success&created=%3E%3D${slot_ts}&per_page=1" --jq '.total_count') \
+              now=$(date -u -d "${NOW_OVERRIDE:-now}" +%s) || now=''
+              slot_ts=''
+              if [ -n "$now" ]; then slot_ts=$(slot "$now") || slot_ts=''; fi
+              if [ -n "$slot_ts" ] && count=$(gh api "repos/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&status=success&created=%3E%3D${slot_ts}&per_page=1" --jq '.total_count') \
                   && [[ "$count" =~ ^[0-9]+$ ]]; then
                 if (( count > 0 )); then
                   run=false
@@ -262,6 +264,7 @@ jobs:
     needs: [gate, weekly_update]
     if: always() && needs.gate.outputs.worker_missed == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Report that the Worker missed this run
-        run: echo "::error::The scheduler Worker did not start this run; the fallback did the work." && exit 1
+        run: echo "::error::No successful workflow_dispatch run since the 11:23 UTC slot (the scheduler Worker missed it, or its run failed); this fallback did the work." && exit 1

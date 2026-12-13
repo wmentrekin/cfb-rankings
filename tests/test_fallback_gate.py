@@ -69,7 +69,7 @@ def _run_gate(tmp_path, workflow, now, gh_body, event="schedule"):
         "NOW_OVERRIDE": now,
         "GH_TOKEN": "dummy",
     }
-    result = subprocess.run([BASH, "-e", "-c", _gate_script(workflow)], env=env,
+    result = subprocess.run([BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", _gate_script(workflow)], env=env,
                             capture_output=True, text=True, cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     outputs = dict(l.split("=", 1) for l in out.read_text().splitlines() if l)
@@ -80,7 +80,7 @@ def _run_gate(tmp_path, workflow, now, gh_body, event="schedule"):
 
 def _slot(workflow, now):
     epoch = int(datetime.fromisoformat(now.replace("Z", "+00:00")).timestamp())
-    result = subprocess.run([BASH, "-e", "-c", _functions_only(workflow) + f"\nslot {epoch}"],
+    result = subprocess.run([BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", _functions_only(workflow) + f"\nslot {epoch}"],
                             capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
     assert result.returncode == 0, result.stderr
     return result.stdout.strip()
@@ -193,7 +193,7 @@ def test_slot_is_always_at_or_before_now_and_on_11_23(workflow):
     script = _functions_only(workflow) + (
         "\nfor t in $(seq 1796342400 3600 1798156800); do printf '%s %s\\n' \"$t\" \"$(slot \"$t\")\"; done"
     )
-    result = subprocess.run([BASH, "-e", "-c", script], capture_output=True, text=True,
+    result = subprocess.run([BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", script], capture_output=True, text=True,
                             env={"PATH": os.environ["PATH"]})
     assert result.returncode == 0, result.stderr
     for line in result.stdout.splitlines():
