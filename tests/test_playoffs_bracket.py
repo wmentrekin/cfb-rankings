@@ -170,7 +170,9 @@ def test_incomplete_bracket_still_builds_with_placeholders():
     by_slot = _games_by_slot(bracket)
     assert by_slot["FR2"]["top"]["team"] == "Oregon" and by_slot["FR2"]["winner"] == "top"
     qf = by_slot["QF1"]
-    assert qf["status"] == "scheduled" and qf["bottom"] == {"seed": None, "team": None, "score": None, "from": "FR1"}
+    # Alabama (9) won FR1, so it is carried into QF1 (advance_winners); the bye seed stays on top
+    assert qf["status"] == "scheduled" and qf["bottom"] == {"seed": 9, "team": "Alabama", "score": None, "from": "FR1"}
+    assert qf["top"]["seed"] == 1 and qf["top"]["team"] is None  # no stored row seeds the bye team here
     assert by_slot["SF1"]["top"] == {"seed": None, "team": None, "score": None, "from": "QF1"}
     assert by_slot["CH"]["bottom"]["from"] == "SF2"
 
@@ -425,11 +427,12 @@ def _side_tuple(side):
 
 
 def test_semifinal_with_only_the_later_feeder_team_known_puts_it_on_the_bottom():
-    # SF2 is fed by QF3 (top) / QF4 (bottom); Ole Miss came through QF4.
+    # SF2 is fed by QF3 (top) / QF4 (bottom); Ole Miss came through QF4. The empty top side is
+    # then filled with QF3's winner, Miami, by advance_winners.
     for placeholder in (None, "TBD"):
         rows = _one_sided(_rows(), 22, "Ole Miss", placeholder)
         sf2 = _games_by_slot(build_actual_bracket(rows, 2025))["SF2"]
-        assert _side_tuple(sf2["top"]) == (None, None, "QF3"), placeholder
+        assert _side_tuple(sf2["top"]) == (10, "Miami", "QF3"), placeholder
         assert _side_tuple(sf2["bottom"]) == (6, "Ole Miss", "QF4"), placeholder
         assert sf2["status"] == "scheduled" and sf2["winner"] is None
 
@@ -437,17 +440,18 @@ def test_semifinal_with_only_the_later_feeder_team_known_puts_it_on_the_bottom()
 def test_semifinal_with_only_the_earlier_feeder_team_known_puts_it_on_top():
     sf2 = _games_by_slot(build_actual_bracket(_one_sided(_rows(), 22, "Miami"), 2025))["SF2"]
     assert _side_tuple(sf2["top"]) == (10, "Miami", "QF3")
-    assert _side_tuple(sf2["bottom"]) == (None, None, "QF4")
+    assert _side_tuple(sf2["bottom"]) == (6, "Ole Miss", "QF4")  # QF4's winner, carried in
     sf1 = _games_by_slot(build_actual_bracket(_one_sided(_rows(), 21, "Oregon"), 2025))["SF1"]
-    assert _side_tuple(sf1["top"]) == (None, None, "QF1") and _side_tuple(sf1["bottom"]) == (5, "Oregon", "QF2")
+    assert _side_tuple(sf1["top"]) == (1, "Indiana", "QF1") and _side_tuple(sf1["bottom"]) == (5, "Oregon", "QF2")
 
 
 def test_championship_with_only_one_finalist_known_sits_on_its_own_feeder_side():
     # CH is fed by SF1 (top) / SF2 (bottom). Indiana is from SF1, Miami from SF2.
     ch = _games_by_slot(build_actual_bracket(_one_sided(_rows(), 30, "Miami"), 2025))["CH"]
-    assert _side_tuple(ch["top"]) == (None, None, "SF1") and _side_tuple(ch["bottom"]) == (10, "Miami", "SF2")
+    # the empty side is then filled with its own feeder's winner (advance_winners)
+    assert _side_tuple(ch["top"]) == (1, "Indiana", "SF1") and _side_tuple(ch["bottom"]) == (10, "Miami", "SF2")
     ch = _games_by_slot(build_actual_bracket(_one_sided(_rows(), 30, "Indiana", "TBD"), 2025))["CH"]
-    assert _side_tuple(ch["top"]) == (1, "Indiana", "SF1") and _side_tuple(ch["bottom"]) == (None, None, "SF2")
+    assert _side_tuple(ch["top"]) == (1, "Indiana", "SF1") and _side_tuple(ch["bottom"]) == (10, "Miami", "SF2")
 
 
 def test_quarterfinal_with_only_the_first_round_team_known_puts_it_on_the_bottom():
