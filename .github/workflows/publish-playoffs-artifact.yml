@@ -4,9 +4,8 @@ name: Publish Playoffs Artifact
 # no CFBD ingest, no rating model, no ratings/rankings write. See
 # scripts/publish_playoffs_artifact.py for the full rationale. Manual dispatch only: this is a one-off/occasional republish path, not a
 # recurring job, and `dry_run` defaults to true so the first look at any season costs
-# nothing and overwrites nothing. No deploy-hook step here -- the site rebuild is
-# deliberately triggered later, by merging the personal-site guard-removal PR, and only
-# after the uploaded payload has been verified (plan.yaml K4).
+# nothing and overwrites nothing. A real publish then fires the personal-site deploy hook, so
+# the site rebuilds with the new bracket instead of waiting for the next weekly-update run.
 #
 # SAFETY POLARITY: the shell test below is `[ "$DRY_RUN" = "false" ]`, not
 # `[ "$DRY_RUN" = "true" ]`. That is deliberate, not a typo -- it makes the safe path (no
@@ -122,6 +121,22 @@ jobs:
             exit 1
           fi
           echo "Confirmed: $MARKER"
+
+      - name: Trigger personal-site rebuild
+        # The site reads R2 only when it builds (personal-site's prebuild fetch), so a publish
+        # without a rebuild changes nothing anyone can see until the next weekly-update run.
+        # Same hook and retry as weekly-update.yml; real publishes only, after the confirmation
+        # above, so a dry run or a failed publish never rebuilds the site.
+        if: github.event.inputs.dry_run == 'false'
+        env:
+          DEPLOY_HOOK_URL: ${{ secrets.PERSONAL_SITE_DEPLOY_HOOK_URL }}
+        run: |
+          if curl -fsS --retry 3 --retry-delay 10 --retry-all-errors --max-time 60 -o /dev/null -X POST "$DEPLOY_HOOK_URL"; then
+            echo "Deploy hook accepted."
+          else
+            echo "::error::The personal-site deploy hook failed, so the site still shows the previous build. Check that the hook URL secret is current and that Cloudflare Pages is still connected to the site repository."
+            exit 1
+          fi
 
       - name: Upload payload artifact
         # Always runs, dry run or not -- this is the only way the built/published payload
