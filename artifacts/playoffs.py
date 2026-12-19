@@ -664,7 +664,46 @@ def build_actual_bracket(
                     top, bottom = _side(None, None, from_slot=top_from), _side(None, None, from_slot=bottom_from)
                 game = _game(round_id, order, None, None, "scheduled", top, bottom)
             games.append(game)
-    return {"games": games, "seeds": seeds, "round_dates": round_dates}
+    return {"games": advance_winners(games), "seeds": seeds, "round_dates": round_dates}
+
+
+def _next_slot(round_id: str, order: int) -> Optional[Tuple[str, str]]:
+    """(slot, side) that the winner of this game plays in next, or None after the championship.
+    The mirror of _feeder_slots: first-round game q feeds the bottom of quarterfinal q; games 2k
+    and 2k+1 of a later round feed the top and bottom of game k of the round after."""
+    if round_id == ROUND_FIRST:
+        return _slot(ROUND_QF, order), "bottom"
+    if round_id == ROUND_QF:
+        return _slot(ROUND_SF, order // 2), "top" if order % 2 == 0 else "bottom"
+    if round_id == ROUND_SF:
+        return _slot(ROUND_CH, 0), "top" if order == 0 else "bottom"
+    return None
+
+
+def advance_winners(games: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Carry the winner of every final game into its side of the next round's game, so the next
+    matchup reads "BYU v Georgia" as soon as the first-round game is over, not "Winner of 8/9".
+
+    Stored rows for a later round often still name a placeholder ("TBD") or have no row at all
+    until CFBD catches up; build_actual_bracket leaves those sides empty. Here an EMPTY side
+    (team null) whose feeder game is final with a winner gets that winner's seed and team. A side
+    that already names a team is never overwritten: a stored row always wins. Its `from` link and
+    null score are kept. Games are walked in round order, so a winner carried into a quarterfinal
+    that is itself final carries on to the semifinal. Returns new game dicts; input is untouched."""
+    out = [{**g, "top": dict(g["top"]), "bottom": dict(g["bottom"])} for g in games]
+    by_slot = {g["slot"]: g for g in out}
+    round_rank = {round_id: i for i, (round_id, _) in enumerate(ROUNDS)}
+    for game in sorted(out, key=lambda g: (round_rank[g["round"]], g["order"])):
+        if game["status"] != "final" or game["winner"] not in ("top", "bottom"):
+            continue
+        target = _next_slot(game["round"], game["order"])
+        if target is None or target[0] not in by_slot:
+            continue
+        winner = game[game["winner"]]
+        side = by_slot[target[0]][target[1]]
+        if side["team"] is None and winner["team"] is not None:
+            side["team"], side["seed"] = winner["team"], winner["seed"]
+    return out
 
 
 # ---------------------------------------------------------------------------
